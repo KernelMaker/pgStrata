@@ -87,6 +87,11 @@
 #include "storage/predicate.h"
 #include "storage/procnumber.h"
 #include "storage/standby.h"
+#include "storage/strata/strata_global.h"
+#include "storage/strata/strata_timetravel.h"
+
+/* GUC check hook — defined in strata_global.c */
+extern bool strata_retention_period_check(char **newval, void **extra, GucSource source);
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
 #include "tsearch/ts_cache.h"
@@ -2152,6 +2157,17 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"strata_enabled", PGC_POSTMASTER, DEVELOPER_OPTIONS,
+			gettext_noop("Enables the strata versioned layer storage engine."),
+			gettext_noop("When enabled, relation page I/O is routed through the strata "
+						 "layer store instead of md.c. Requires server restart."),
+		},
+		&strata_enabled,
+		false,
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, false, NULL, NULL, NULL
@@ -3869,6 +3885,54 @@ struct config_int ConfigureNamesInt[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"strata_pool_size_mb", PGC_POSTMASTER, RESOURCES_MEM,
+			gettext_noop("Sets the size of each strata in-memory layer pool in MB."),
+			gettext_noop("Multiple pools are allocated in a ring buffer. "
+						 "Total shared memory for strata pools is strata_num_pools x this value."),
+		},
+		&strata_pool_size_mb,
+		128, 1, 4096,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_num_pools", PGC_POSTMASTER, RESOURCES_MEM,
+			gettext_noop("Number of strata in-memory layer pool slots."),
+			gettext_noop("More pools absorb flush latency spikes. "
+						 "One is active, the rest buffer frozen layers awaiting flush."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_num_pools,
+		STRATA_NUM_POOLS_DEFAULT, 2, STRATA_NUM_POOLS_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_l0_compaction_trigger", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Number of L0 layer files that triggers compaction."),
+			gettext_noop("0 disables auto-compaction. Lower values reduce read "
+						 "amplification but increase write amplification."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_l0_compaction_trigger,
+		4, 0, 64,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_target_file_size_mb", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Maximum L1 layer file size in MB before splitting."),
+			gettext_noop("During compaction, output files are split at key boundaries "
+						 "when they exceed this size. Smaller values reduce write amplification "
+						 "on subsequent compactions."),
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_MB
+		},
+		&strata_target_file_size_mb,
+		256, 1, 4096,
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, 0, 0, 0, NULL, NULL, NULL
@@ -4993,6 +5057,29 @@ struct config_string ConfigureNamesString[] =
 		check_log_connections, assign_log_connections, NULL
 	},
 
+	{
+		{"strata.travel_time", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Sets the Time Travel target timestamp."),
+			gettext_noop("When set, this connection reads historical data at the specified "
+						 "timestamp. DML and DDL are blocked. Use RESET to return to normal."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_travel_time,
+		NULL,
+		strata_travel_time_check, strata_travel_time_assign, NULL
+	},
+
+	{
+		{"strata.retention_period", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("How far back Time Travel can read (not yet implemented)."),
+			gettext_noop("Retention trimming is planned for a future release. "
+						 "All layer history is currently retained."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_retention_period,
+		NULL,
+		strata_retention_period_check, NULL, NULL
+	},
 
 	/* End-of-list marker */
 	{

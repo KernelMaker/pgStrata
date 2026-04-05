@@ -1282,6 +1282,11 @@ RegisterTwoPhaseRecord(TwoPhaseRmgrId rmid, uint16 info,
  * contents of the file, issuing an error when finding corrupted data.  If
  * missing_ok is true, which indicates that missing files can be safely
  * ignored, then return NULL.  This state can be reached when doing recovery.
+ *
+ * [Zhao] Reads pg_twophase files directly from disk, not via strata layers.
+ * Safe for Time Travel: only called during crash recovery (before connections)
+ * or by COMMIT/ROLLBACK PREPARED (write commands, blocked in TT mode).
+ * Historical twophase data is served via StrataTwoPhaseFileKey.
  */
 static char *
 ReadTwoPhaseFile(TransactionId xid, bool missing_ok)

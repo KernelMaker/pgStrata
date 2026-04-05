@@ -13,16 +13,22 @@
 
 #include <sys/stat.h>
 
+#include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_tablespace.h"
 #include "commands/dbcommands.h"
 #include "commands/tablespace.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
+#include "storage/smgr.h"
+#include "storage/strata/strata_timetravel.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/numeric.h"
@@ -68,6 +74,72 @@ static const struct size_bytes_unit_alias size_bytes_aliases[] = {
 	{"B", 0},
 	{NULL}
 };
+
+/* Forward declaration — defined after db_dir_size */
+static int64 calculate_relation_size(RelFileLocator *rfn, ProcNumber backend,
+									 ForkNumber forknum);
+
+/*
+ * In Time Travel mode, compute the total size of all relations matching
+ * filter_tblspc from the historical pg_class catalog (reconstructed from
+ * strata layers at the target LSN).  Pass InvalidOid to include all
+ * tablespaces (for pg_database_size).
+ */
+static int64
+calculate_size_from_catalog(Oid filter_tblspc)
+{
+	int64		totalsize = 0;
+	Relation	pg_class_rel;
+	TableScanDesc scan;
+	HeapTuple	tuple;
+
+	pg_class_rel = table_open(RelationRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(pg_class_rel, 0, NULL);
+
+	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	{
+		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
+		RelFileLocator rlocator;
+		RelFileNumber	filenode;
+		ForkNumber	forknum;
+
+		if (!RELKIND_HAS_STORAGE(classForm->relkind))
+			continue;
+
+		/* Resolve tablespace */
+		rlocator.spcOid = classForm->reltablespace;
+		if (rlocator.spcOid == InvalidOid)
+			rlocator.spcOid = MyDatabaseTableSpace;
+
+		/* Tablespace filter for pg_tablespace_size */
+		if (OidIsValid(filter_tblspc) && rlocator.spcOid != filter_tblspc)
+			continue;
+
+		/* Shared catalogs (pg_database, pg_authid, etc.) use dbOid=0 */
+		rlocator.dbOid = classForm->relisshared ? InvalidOid : MyDatabaseId;
+
+		/* Resolve relfilenode (mapped relations have relfilenode == 0) */
+		filenode = classForm->relfilenode;
+		if (!RelFileNumberIsValid(filenode))
+		{
+			filenode = RelationMapOidToFilenumber(classForm->oid,
+												  classForm->relisshared);
+			if (!RelFileNumberIsValid(filenode))
+				continue;
+		}
+		rlocator.relNumber = filenode;
+
+		/* Sum all forks */
+		for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+			totalsize += calculate_relation_size(&rlocator, INVALID_PROC_NUMBER,
+												 forknum);
+	}
+
+	table_endscan(scan);
+	table_close(pg_class_rel, AccessShareLock);
+
+	return totalsize;
+}
 
 /* Return physical size of directory contents, or 0 if dir doesn't exist */
 static int64
@@ -123,6 +195,20 @@ calculate_database_size(Oid dbOid)
 	char		dirpath[MAXPGPATH];
 	char		pathname[MAXPGPATH + 21 + sizeof(TABLESPACE_VERSION_DIRECTORY)];
 	AclResult	aclresult;
+
+	/*
+	 * In Time Travel mode, compute from the historical catalog instead of
+	 * the filesystem.  Only the current database is accessible (layers
+	 * only contain data for this database).
+	 */
+	if (StrataTimeTravelActive())
+	{
+		if (dbOid != MyDatabaseId)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("pg_database_size for other databases is not supported in Time Travel mode")));
+		return calculate_size_from_catalog(InvalidOid);
+	}
 
 	/*
 	 * User must have connect privilege for target database or have privileges
@@ -216,6 +302,14 @@ calculate_tablespace_size(Oid tblspcOid)
 	DIR		   *dirdesc;
 	struct dirent *direntry;
 	AclResult	aclresult;
+
+	/*
+	 * In Time Travel mode, compute from the historical catalog instead of
+	 * the filesystem.  Only relations in the current database are counted
+	 * (layers only contain data for this database).
+	 */
+	if (StrataTimeTravelActive())
+		return calculate_size_from_catalog(tblspcOid);
 
 	/*
 	 * User must have privileges of pg_read_all_stats or have CREATE privilege
@@ -329,6 +423,21 @@ calculate_relation_size(RelFileLocator *rfn, ProcNumber backend, ForkNumber fork
 	RelPathStr	relationpath;
 	char		pathname[MAXPGPATH];
 	unsigned int segcount = 0;
+
+	/*
+	 * In Time Travel mode the physical files reflect the current state,
+	 * not the historical state at the target LSN.  Route through smgr
+	 * so strata_nblocks returns the versioned size from layers.
+	 */
+	if (StrataTimeTravelActive())
+	{
+		SMgrRelation srel;
+		BlockNumber	nblocks;
+
+		srel = smgropen(*rfn, backend);
+		nblocks = smgrnblocks(srel, forknum);
+		return (int64) nblocks * BLCKSZ;
+	}
 
 	relationpath = relpathbackend(*rfn, backend, forknum);
 

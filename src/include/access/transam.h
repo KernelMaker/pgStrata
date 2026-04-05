@@ -281,6 +281,7 @@ extern bool TransactionIdFollowsOrEquals(TransactionId id1, TransactionId id2);
 extern TransactionId TransactionIdLatest(TransactionId mainxid,
 										 int nxids, const TransactionId *xids);
 extern XLogRecPtr TransactionIdGetCommitLSN(TransactionId xid);
+extern void ResetTransactionLogCache(void);
 
 /* in transam/varsup.c */
 extern Size VarsupShmemSize(void);

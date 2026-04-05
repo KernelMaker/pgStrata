@@ -71,6 +71,8 @@
 #include "storage/ipc.h"
 #include "storage/md.h"
 #include "storage/smgr.h"
+#include "storage/strata/strata_global.h"
+#include "storage/strata/strata_smgr.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 
@@ -148,6 +150,29 @@ static const f_smgr smgrsw[] = {
 		.smgr_immedsync = mdimmedsync,
 		.smgr_registersync = mdregistersync,
 		.smgr_fd = mdfd,
+	},
+	/* strata versioned layer store */
+	{
+		.smgr_init = strata_init,
+		.smgr_shutdown = NULL,
+		.smgr_open = strata_open,
+		.smgr_close = strata_close,
+		.smgr_create = strata_create,
+		.smgr_exists = strata_exists,
+		.smgr_unlink = strata_unlink,
+		.smgr_extend = strata_extend,
+		.smgr_zeroextend = strata_zeroextend,
+		.smgr_prefetch = strata_prefetch,
+		.smgr_maxcombine = strata_maxcombine,
+		.smgr_readv = strata_readv,
+		.smgr_startreadv = strata_startreadv,
+		.smgr_writev = strata_writev,
+		.smgr_writeback = strata_writeback,
+		.smgr_nblocks = strata_nblocks,
+		.smgr_truncate = strata_truncate,
+		.smgr_immedsync = strata_immedsync,
+		.smgr_registersync = strata_registersync,
+		.smgr_fd = strata_fd,
 	}
 };
 
@@ -273,7 +298,11 @@ smgropen(RelFileLocator rlocator, ProcNumber backend)
 		reln->smgr_targblock = InvalidBlockNumber;
 		for (int i = 0; i <= MAX_FORKNUM; ++i)
 			reln->smgr_cached_nblocks[i] = InvalidBlockNumber;
-		reln->smgr_which = 0;	/* we only have md.c at present */
+		/* Select storage backend: strata if enabled and not in bootstrap */
+		if (strata_enabled && !IsBootstrapProcessingMode())
+			reln->smgr_which = 1;	/* strata versioned layer store */
+		else
+			reln->smgr_which = 0;	/* magnetic disk (md.c) */
 
 		/* it is not pinned yet */
 		reln->pincount = 0;

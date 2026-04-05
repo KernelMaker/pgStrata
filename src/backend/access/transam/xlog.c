@@ -92,6 +92,9 @@
 #include "storage/procarray.h"
 #include "storage/reinit.h"
 #include "storage/spin.h"
+#include "storage/strata/strata_ingest_worker.h"
+#include "storage/strata/strata_flush.h"
+#include "storage/strata/strata_global.h"
 #include "storage/sync.h"
 #include "utils/guc_hooks.h"
 #include "utils/guc_tables.h"
@@ -2481,6 +2484,9 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 				/* signal that we need to wakeup walsenders later */
 				WalSndWakeupRequest();
 
+				/* Wake strata ingest worker if running */
+				StrataIngestWakeup();
+
 				LogwrtResult.Flush = LogwrtResult.Write;	/* end of page */
 
 				if (XLogArchivingActive())
@@ -2552,6 +2558,9 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 
 		/* signal that we need to wakeup walsenders later */
 		WalSndWakeupRequest();
+
+		/* Wake strata ingest worker if running */
+		StrataIngestWakeup();
 
 		LogwrtResult.Flush = LogwrtResult.Write;
 	}
@@ -4340,6 +4349,12 @@ WriteControlFile(void)
 						XLOG_CONTROL_FILE)));
 }
 
+/*
+ * [Zhao] Reads pg_control directly from disk, not via strata layers.
+ * Safe for Time Travel: only called during postmaster startup
+ * (LocalProcessControlFile), before any backend connections exist.
+ * Historical checkpoint data is served via StrataCheckpointKey.
+ */
 static void
 ReadControlFile(void)
 {
@@ -7318,6 +7333,19 @@ CreateCheckPoint(int flags)
 	END_CRIT_SECTION();
 
 	/*
+	 * Strata: flush in-memory layer at shutdown so all captured WAL data is
+	 * persisted to on-disk delta layers before shared memory goes away.
+	 * This advances persisted_lsn so WAL re-ingestion on restart is minimal.
+	 * Must be outside the critical section (does file I/O).
+	 *
+	 * Only flush on actual shutdown, not end-of-recovery (which also sets
+	 * shutdown=true).  After crash recovery the server continues running and
+	 * the in-memory layer remains accessible in shared memory.
+	 */
+	if ((flags & CHECKPOINT_IS_SHUTDOWN) && strata_enabled)
+		StrataFlushLayer();
+
+	/*
 	 * WAL summaries end when the next XLOG_CHECKPOINT_REDO or
 	 * XLOG_CHECKPOINT_SHUTDOWN record is reached. This is the first point
 	 * where (a) we're not inside of a critical section and (b) we can be
@@ -8038,6 +8066,20 @@ KeepLogSeg(XLogRecPtr recptr, XLogSegNo *logSegNo)
 		XLByteToSeg(keep, unsummarized_segno, wal_segment_size);
 		if (unsummarized_segno < segno)
 			segno = unsummarized_segno;
+	}
+
+	/*
+	 * Strata: retain WAL from persisted_lsn so crash recovery can
+	 * re-ingest WAL records to rebuild the in-memory layer.
+	 */
+	keep = StrataGetRetentionLsn();
+	if (keep != InvalidXLogRecPtr && keep < recptr)
+	{
+		XLogSegNo	strata_segno;
+
+		XLByteToSeg(keep, strata_segno, wal_segment_size);
+		if (strata_segno < segno)
+			segno = strata_segno;
 	}
 
 	/* but, keep at least wal_keep_size if that's set */

@@ -66,6 +66,16 @@ extern RBTree *rbt_create(Size node_size,
 						  rbt_freefunc freefunc,
 						  void *arg);
 
+extern Size rbt_size(void);
+
+extern void rbt_init(RBTree *tree,
+					 Size node_size,
+					 rbt_comparator comparator,
+					 rbt_combiner combiner,
+					 rbt_allocfunc allocfunc,
+					 rbt_freefunc freefunc,
+					 void *arg);
+
 extern RBTNode *rbt_find(RBTree *rbt, const RBTNode *data);
 extern RBTNode *rbt_find_great(RBTree *rbt, const RBTNode *data, bool equal_match);
 extern RBTNode *rbt_find_less(RBTree *rbt, const RBTNode *data, bool equal_match);

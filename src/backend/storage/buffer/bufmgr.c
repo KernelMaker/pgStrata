@@ -61,6 +61,7 @@
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
+#include "storage/strata/strata_timetravel.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
 #include "utils/rel.h"
@@ -79,6 +80,15 @@
 /* Bits in SyncOneBuffer's return value */
 #define BUF_WRITTEN				0x01
 #define BUF_REUSABLE			0x02
+
+/*
+ * Strata Time Travel: should this read use local (per-backend) buffers?
+ *
+ * True for temp tables (per PG convention) and for Time Travel reads
+ * (historical pages must not pollute the shared buffer pool).
+ */
+#define UseLocalBuffers(persistence) \
+	((persistence) == RELPERSISTENCE_TEMP || StrataTimeTravelActive())
 
 #define RELS_BSEARCH_THRESHOLD		20
 
@@ -1126,7 +1136,7 @@ PinBufferForBlock(Relation rel,
 			persistence == RELPERSISTENCE_PERMANENT ||
 			persistence == RELPERSISTENCE_UNLOGGED));
 
-	if (persistence == RELPERSISTENCE_TEMP)
+	if (UseLocalBuffers(persistence))
 	{
 		io_context = IOCONTEXT_NORMAL;
 		io_object = IOOBJECT_TEMP_RELATION;
@@ -1143,7 +1153,7 @@ PinBufferForBlock(Relation rel,
 									   smgr->smgr_rlocator.locator.relNumber,
 									   smgr->smgr_rlocator.backend);
 
-	if (persistence == RELPERSISTENCE_TEMP)
+	if (UseLocalBuffers(persistence))
 	{
 		bufHdr = LocalBufferAlloc(smgr, forkNum, blockNum, foundPtr);
 		if (*foundPtr)
@@ -1635,7 +1645,7 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 	IOContext	io_context;
 	IOObject	io_object;
 
-	if (operation->persistence == RELPERSISTENCE_TEMP)
+	if (UseLocalBuffers(operation->persistence))
 	{
 		io_context = IOCONTEXT_NORMAL;
 		io_object = IOOBJECT_TEMP_RELATION;
@@ -1786,7 +1796,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	if (flags & READ_BUFFERS_SYNCHRONOUSLY)
 		ioh_flags |= PGAIO_HF_SYNCHRONOUS;
 
-	if (persistence == RELPERSISTENCE_TEMP)
+	if (UseLocalBuffers(persistence))
 	{
 		io_context = IOCONTEXT_NORMAL;
 		io_object = IOOBJECT_TEMP_RELATION;
@@ -1887,7 +1897,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 										  operation->smgr->smgr_rlocator.backend,
 										  true);
 
-		if (persistence == RELPERSISTENCE_TEMP)
+		if (UseLocalBuffers(persistence))
 			pgBufferUsage.local_blks_hit += 1;
 		else
 			pgBufferUsage.shared_blks_hit += 1;
@@ -1927,6 +1937,47 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 			io_pages[io_buffers_len++] = BufferGetBlock(buffers[i]);
 		}
 
+		/*
+		 * Strata Time Travel: bypass AIO, read synchronously from layers.
+		 * Page reconstruction is multi-step (layer search + WAL redo) and
+		 * cannot be expressed as a single preadv().
+		 */
+		if (smgr_force_sync_reads)
+		{
+			smgrreadv(operation->smgr, forknum,
+					  blocknum + nblocks_done,
+					  io_pages, io_buffers_len);
+
+			for (int bi = 0; bi < io_buffers_len; bi++)
+			{
+				BufferDesc *buf_hdr;
+
+				/*
+				 * [Zhao] smgr_force_sync_reads is only set during Time
+				 * Travel, which always uses local buffers.  The else
+				 * branch is kept for robustness in case sync reads are
+				 * needed for shared buffers in the future.
+				 */
+				Assert(UseLocalBuffers(persistence));
+				if (UseLocalBuffers(persistence))
+				{
+					buf_hdr = GetLocalBufferDescriptor(-io_buffers[bi] - 1);
+					TerminateLocalBufferIO(buf_hdr, false, BM_VALID, false);
+				}
+				else
+				{
+					buf_hdr = GetBufferDescriptor(io_buffers[bi] - 1);
+					TerminateBufferIO(buf_hdr, false, BM_VALID, true, false);
+				}
+			}
+
+			operation->nblocks_done += io_buffers_len;
+			pgaio_io_release(ioh);
+			pgaio_wref_clear(&operation->io_wref);
+			*nblocks_progress = io_buffers_len;
+			return false;
+		}
+
 		/* get a reference to wait for in WaitReadBuffers() */
 		pgaio_io_get_wref(ioh, &operation->io_wref);
 
@@ -1934,7 +1985,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 		pgaio_io_set_handle_data_32(ioh, (uint32 *) io_buffers, io_buffers_len);
 
 		pgaio_io_register_callbacks(ioh,
-									persistence == RELPERSISTENCE_TEMP ?
+									UseLocalBuffers(persistence) ?
 									PGAIO_HCB_LOCAL_BUFFER_READV :
 									PGAIO_HCB_SHARED_BUFFER_READV,
 									flags);
@@ -1957,7 +2008,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 		pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
 								io_start, 1, io_buffers_len * BLCKSZ);
 
-		if (persistence == RELPERSISTENCE_TEMP)
+		if (UseLocalBuffers(persistence))
 			pgBufferUsage.local_blks_read += io_buffers_len;
 		else
 			pgBufferUsage.shared_blks_read += io_buffers_len;
@@ -5437,7 +5488,15 @@ MarkBufferDirtyHint(Buffer buffer, bool buffer_std)
 
 	if (BufferIsLocal(buffer))
 	{
-		MarkLocalBufferDirty(buffer);
+		/*
+		 * In Time Travel mode, local buffers hold historical pages
+		 * reconstructed from strata layers.  Hint-bit updates on these
+		 * pages are harmless in-memory but must never be flushed: there
+		 * is no valid write-back target for historical data.  Skip the
+		 * dirty mark so FlushLocalBuffer is never triggered.
+		 */
+		if (!StrataTimeTravelActive())
+			MarkLocalBufferDirty(buffer);
 		return;
 	}
 

@@ -43,6 +43,8 @@
 #include "pg_trace.h"
 #include "pgstat.h"
 #include "storage/proc.h"
+#include "storage/strata/strata_slru_ingest.h"
+#include "storage/strata/strata_timetravel.h"
 #include "storage/sync.h"
 #include "utils/guc_hooks.h"
 
@@ -741,6 +743,32 @@ TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn)
 	int			lsnindex;
 	char	   *byteptr;
 	XidStatus	status;
+
+	/*
+	 * Strata Time Travel: read CLOG page directly from layers into a
+	 * private buffer, bypassing the shared SLRU cache entirely.
+	 *
+	 * The shared SLRU cache contains current-timeline CLOG pages.
+	 * Returning a cached page would give current commit statuses, not
+	 * historical ones.  For a transaction that was in-progress at the
+	 * target LSN but committed later, the cached page would incorrectly
+	 * show "committed", making the tuple visible when it shouldn't be.
+	 *
+	 * We use a per-backend static buffer so no shared memory is touched.
+	 * No bank lock is acquired, so the caller must not release one.
+	 * The *lsn output is not meaningful for TT and is set to Invalid.
+	 */
+	if (StrataTimeTravelActive())
+	{
+		static char tt_clog_page[BLCKSZ];
+
+		if (!StrataSlruReadPage(XactCtl, pageno, tt_clog_page))
+			MemSet(tt_clog_page, 0, BLCKSZ);	/* missing = all in_progress */
+
+		status = (tt_clog_page[byteno] >> bshift) & CLOG_XACT_BITMASK;
+		*lsn = InvalidXLogRecPtr;
+		return status;
+	}
 
 	/* lock is acquired by SimpleLruReadPage_ReadOnly */
 

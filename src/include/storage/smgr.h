@@ -141,4 +141,16 @@ extern void pgaio_io_set_target_smgr(PgAioHandle *ioh,
 									 int nblocks,
 									 bool skip_fsync);
 
+/*
+ * Per-backend flag: when true, bufmgr reads bypass AIO and use
+ * synchronous smgrreadv() instead of smgrstartreadv().  Set by
+ * strata Time Travel mode so reads go through strata_readv (layer
+ * reconstruction) rather than mdstartreadv (disk I/O).
+ *
+ * Strata page reconstruction is a multi-step, multi-file process
+ * (layer search + B-tree lookup + WAL redo) that cannot be expressed
+ * as a single preadv() — hence synchronous bypass for now.
+ */
+extern bool smgr_force_sync_reads;
+
 #endif							/* SMGR_H */

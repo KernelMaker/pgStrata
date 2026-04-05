@@ -24,6 +24,9 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
+#include "storage/strata/strata_compact_worker.h"
+#include "storage/strata/strata_flush_worker.h"
+#include "storage/strata/strata_ingest_worker.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procsignal.h"
@@ -132,6 +135,15 @@ static const struct
 	},
 	{
 		"TablesyncWorkerMain", TablesyncWorkerMain
+	},
+	{
+		"StrataFlushWorkerMain", StrataFlushWorkerMain
+	},
+	{
+		"StrataIngestWorkerMain", StrataIngestWorkerMain
+	},
+	{
+		"StrataCompactWorkerMain", StrataCompactWorkerMain
 	}
 };
 

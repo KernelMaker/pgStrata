@@ -110,6 +110,9 @@
 #include "replication/slotsync.h"
 #include "replication/walsender.h"
 #include "storage/aio_subsys.h"
+#include "storage/strata/strata_compact_worker.h"
+#include "storage/strata/strata_flush_worker.h"
+#include "storage/strata/strata_ingest_worker.h"
 #include "storage/fd.h"
 #include "storage/io_worker.h"
 #include "storage/ipc.h"
@@ -925,6 +928,13 @@ PostmasterMain(int argc, char *argv[])
 	 * before any modules had a chance to take the background worker slots.
 	 */
 	ApplyLauncherRegister();
+
+	/*
+	 * Register strata background workers (flush, ingest, compact).
+	 */
+	StrataFlushWorkerRegister();
+	StrataIngestWorkerRegister();
+	StrataCompactWorkerRegister();
 
 	/*
 	 * process any libraries that should be preloaded at postmaster start

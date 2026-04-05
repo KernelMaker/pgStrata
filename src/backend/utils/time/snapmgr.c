@@ -117,6 +117,7 @@
 #include "storage/fd.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
+#include "storage/strata/strata_timetravel.h"
 #include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
@@ -271,6 +272,14 @@ Snapshot
 GetTransactionSnapshot(void)
 {
 	/*
+	 * Strata Time Travel: return the synthetic snapshot at the target LSN.
+	 * This snapshot has xmin/xmax from the historical checkpoint and
+	 * xcnt=0 (all XIDs resolved via CLOG at the target LSN).
+	 */
+	if (StrataTimeTravelActive())
+		return StrataTimeTravelSnapshot();
+
+	/*
 	 * Return historic snapshot if doing logical decoding.
 	 *
 	 * Historic snapshots are only usable for catalog access, not for
@@ -383,6 +392,10 @@ GetLatestSnapshot(void)
 Snapshot
 GetCatalogSnapshot(Oid relid)
 {
+	/* Strata Time Travel: use the same synthetic snapshot for catalogs */
+	if (StrataTimeTravelActive())
+		return StrataTimeTravelSnapshot();
+
 	/*
 	 * Return historic snapshot while we're doing logical decoding, so we can
 	 * see the appropriate state of the catalog.

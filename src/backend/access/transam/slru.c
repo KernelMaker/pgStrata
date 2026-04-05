@@ -71,6 +71,8 @@
 #include "storage/fd.h"
 #include "storage/shmem.h"
 #include "utils/guc.h"
+#include "storage/strata/strata_slru_ingest.h"
+#include "storage/strata/strata_timetravel.h"
 
 /*
  * Converts segment number to the filename of the segment.
@@ -169,6 +171,7 @@ typedef enum
 	SLRU_WRITE_FAILED,
 	SLRU_FSYNC_FAILED,
 	SLRU_CLOSE_FAILED,
+	SLRU_STRATA_READ_FAILED,	/* [Zhao] strata layer lookup failed in TT mode */
 } SlruErrorCause;
 
 static SlruErrorCause slru_errcause;
@@ -810,6 +813,21 @@ SlruPhysicalReadPage(SlruCtl ctl, int64 pageno, int slotno)
 	char		path[MAXPGPATH];
 	int			fd;
 
+	/*
+	 * [Zhao] Strata Time Travel: read SLRU page from layers at target LSN.
+	 * On failure, set slru_errcause and return false so the caller
+	 * (SimpleLruReadPage) cleans up page state before reporting via
+	 * SlruReportIOError.
+	 */
+	if (StrataTimeTravelActive())
+	{
+		if (StrataSlruReadPage(ctl, pageno, shared->page_buffer[slotno]))
+			return true;
+		slru_errcause = SLRU_STRATA_READ_FAILED;
+		slru_errno = 0;
+		return false;
+	}
+
 	SlruFileName(ctl, path, segno);
 
 	/*
@@ -1107,6 +1125,15 @@ SlruReportIOError(SlruCtl ctl, int64 pageno, TransactionId xid)
 					 errmsg("could not access status of transaction %u", xid),
 					 errdetail("Could not close file \"%s\": %m.",
 							   path)));
+			break;
+		case SLRU_STRATA_READ_FAILED:
+			/* [Zhao] strata layer read failed during Time Travel */
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("could not access status of transaction %u", xid),
+					 errdetail("Failed to read SLRU page %s/" INT64_FORMAT
+							   " from strata layers at target LSN.",
+							   ctl->Dir, pageno)));
 			break;
 		default:
 			/* can't get here, we trust */

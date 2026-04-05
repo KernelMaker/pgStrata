@@ -54,6 +54,8 @@
 #include "storage/lwlock.h"
 #include "utils/inval.h"
 #include "utils/relmapper.h"
+#include "storage/strata/strata_meta_ingest.h"
+#include "storage/strata/strata_timetravel.h"
 
 
 /*
@@ -632,7 +634,14 @@ RelationMapFinishBootstrap(void)
 	Assert(pending_shared_updates.num_mappings == 0);
 	Assert(pending_local_updates.num_mappings == 0);
 
-	/* Write the files; no WAL or sinval needed */
+	/*
+	 * Write the files; no WAL during bootstrap.
+	 *
+	 * XLogInsert is not functional during bootstrap mode — catalog
+	 * inserts skip WAL (RelationNeedsWAL returns false) and the WAL
+	 * insert state is not properly initialized.  Strata seeds relmaps
+	 * from disk on first startup instead.
+	 */
 	LWLockAcquire(RelationMappingLock, LW_EXCLUSIVE);
 	write_relmap_file(&shared_map, false, false, false,
 					  InvalidOid, GLOBALTABLESPACE_OID, "global");
@@ -789,6 +798,33 @@ read_relmap_file(RelMapFile *map, char *dbpath, bool lock_held, int elevel)
 	int			r;
 
 	Assert(elevel >= ERROR);
+
+	/* Strata Time Travel: read relmap from layers at target LSN */
+	if (StrataTimeTravelActive())
+	{
+		Oid		spcOid;
+		Oid		dbOid;
+
+		if (strcmp(dbpath, "global") == 0)
+		{
+			spcOid = GLOBALTABLESPACE_OID;
+			dbOid = 0;
+		}
+		else
+		{
+			spcOid = DEFAULTTABLESPACE_OID;
+			dbOid = MyDatabaseId;
+		}
+
+		if (StrataReadRelMapAtLsn(StrataTimeTravelLsn(), spcOid, dbOid,
+								   (char *) map, sizeof(RelMapFile)))
+			return;
+
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("strata: relmap %s not found at target LSN",
+						dbpath)));
+	}
 
 	/*
 	 * Grab the lock to prevent the file from being updated while we read it,

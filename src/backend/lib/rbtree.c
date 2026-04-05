@@ -122,6 +122,46 @@ rbt_create(Size node_size,
 	return tree;
 }
 
+/*
+ * rbt_size: return the size of an RBTree struct.
+ *
+ * Used by callers that need to allocate the struct from shared memory
+ * or a custom allocator rather than palloc.
+ */
+Size
+rbt_size(void)
+{
+	return sizeof(RBTree);
+}
+
+/*
+ * rbt_init: initialize an RBTree in caller-provided memory.
+ *
+ * Like rbt_create, but the RBTree struct is provided by the caller
+ * instead of being palloc'd.  This is needed when the tree must live
+ * in shared memory (where palloc'd memory would be freed when child
+ * processes reinitialize their memory contexts).
+ */
+void
+rbt_init(RBTree *tree,
+		 Size node_size,
+		 rbt_comparator comparator,
+		 rbt_combiner combiner,
+		 rbt_allocfunc allocfunc,
+		 rbt_freefunc freefunc,
+		 void *arg)
+{
+	Assert(node_size > sizeof(RBTNode));
+
+	tree->root = RBTNIL;
+	tree->node_size = node_size;
+	tree->comparator = comparator;
+	tree->combiner = combiner;
+	tree->allocfunc = allocfunc;
+	tree->freefunc = freefunc;
+	tree->arg = arg;
+}
+
 /* Copy the additional data fields from one RBTNode to another */
 static inline void
 rbt_copy_data(RBTree *rbt, RBTNode *dest, const RBTNode *src)

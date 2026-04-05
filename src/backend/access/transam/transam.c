@@ -403,3 +403,16 @@ TransactionIdGetCommitLSN(TransactionId xid)
 
 	return result;
 }
+
+/*
+ * ResetTransactionLogCache
+ *		Invalidate the single-entry TransactionLogFetch cache.
+ *
+ * [Zhao] Called when Time Travel mode transitions (activate, deactivate,
+ * or timestamp change) to prevent stale cross-timeline cache hits.
+ */
+void
+ResetTransactionLogCache(void)
+{
+	cachedFetchXid = InvalidTransactionId;
+}
