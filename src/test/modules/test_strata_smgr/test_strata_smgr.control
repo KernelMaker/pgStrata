@@ -1,0 +1,4 @@
+comment = 'Test module for Strata smgr backend internals (Phase 2)'
+default_version = '1.0'
+module_pathname = '$libdir/test_strata_smgr'
+relocatable = true

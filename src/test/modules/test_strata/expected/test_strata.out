@@ -1,0 +1,58 @@
+CREATE EXTENSION test_strata;
+SELECT test_strata_key();
+NOTICE:  test_strata_key: starting
+NOTICE:  test_strata_key: PASSED
+ test_strata_key 
+-----------------
+ 
+(1 row)
+
+SELECT test_strata_blob();
+NOTICE:  test_strata_blob: starting
+NOTICE:  test_strata_blob: PASSED
+ test_strata_blob 
+------------------
+ 
+(1 row)
+
+SELECT test_strata_blobref();
+NOTICE:  test_strata_blobref: starting
+NOTICE:  test_strata_blobref: PASSED
+ test_strata_blobref 
+---------------------
+ 
+(1 row)
+
+SELECT test_strata_file_index();
+NOTICE:  test_strata_file_index: starting
+NOTICE:  test_strata_file_index: built tree with 1 blocks, root=0
+NOTICE:  test_strata_file_index: PASSED
+ test_strata_file_index 
+------------------------
+ 
+(1 row)
+
+SELECT test_strata_delta_layer();
+NOTICE:  test_strata_delta_layer: starting
+NOTICE:  test_strata_delta_layer: PASSED
+ test_strata_delta_layer 
+-------------------------
+ 
+(1 row)
+
+SELECT test_strata_delta_collect();
+NOTICE:  test_strata_delta_collect: starting
+NOTICE:  test_strata_delta_collect: PASSED
+ test_strata_delta_collect 
+---------------------------
+ 
+(1 row)
+
+SELECT test_strata_key_ranges();
+NOTICE:  test_strata_key_ranges: starting
+NOTICE:  test_strata_key_ranges: PASSED
+ test_strata_key_ranges 
+------------------------
+ 
+(1 row)
+

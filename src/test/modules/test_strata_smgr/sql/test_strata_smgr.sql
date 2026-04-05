@@ -1,0 +1,159 @@
+-- Tests for Strata smgr backend internals (Phase 2)
+--
+-- These tests verify that strata internals work correctly:
+-- WAL ingest, in-memory layer, relation size tracking, pool management.
+--
+-- NOTE: This test must run with strata_enabled=on and io_method=sync.
+
+CREATE EXTENSION test_strata_smgr;
+
+-- ================================================================
+-- Test 1: Strata is enabled and WAL ingest hook is installed
+-- ================================================================
+SELECT strata_is_enabled() AS enabled;
+SELECT strata_wal_ingest_active() AS wal_ingest;
+
+-- ================================================================
+-- Test 2: Pool is initialized with non-zero capacity
+-- ================================================================
+SELECT strata_pool_capacity() > 0 AS pool_has_capacity;
+-- Pool should have some usage (RBTree struct, layer struct, etc.)
+SELECT strata_pool_bytes_used() > 0 AS pool_has_initial_usage;
+
+-- Record initial pool usage
+SELECT strata_pool_bytes_used() AS initial_pool_used \gset
+
+-- ================================================================
+-- Test 3: Persisted LSN starts at 0/0 (no persisted layers yet)
+-- ================================================================
+SELECT strata_persisted_lsn() AS persisted_lsn;
+
+-- ================================================================
+-- Test 4: CREATE TABLE creates StrataRelSizeKey entries
+-- ================================================================
+CREATE TABLE strata_test (id int, val text);
+
+-- Get the relation's physical identifiers
+SELECT c.reltablespace AS spc,
+       d.oid AS db,
+       c.relfilenode AS rel
+FROM pg_class c, pg_database d
+WHERE c.relname = 'strata_test'
+  AND d.datname = current_database() \gset
+
+-- Relation size key should exist in layers with nblocks = 0
+-- (Main fork, forknum = 0)
+SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) >= 0 AS main_fork_tracked;
+
+-- ================================================================
+-- Test 5: INSERT causes page data to enter the in-memory layer
+-- ================================================================
+
+-- Record pool usage before insert
+SELECT strata_pool_bytes_used() AS pre_insert_pool \gset
+
+INSERT INTO strata_test VALUES (1, 'hello'), (2, 'world');
+
+-- Pool usage should have grown (WAL ingest captured page data)
+SELECT strata_pool_bytes_used() > :pre_insert_pool AS pool_grew_after_insert;
+
+-- Block 0 of the relation should now be in the open layer
+-- (heap data goes into block 0 for small tables)
+SELECT strata_open_layer_has_key(:spc, :db, :rel, 0, 0) AS block0_in_layer;
+
+-- Verify it's stored as will_init (FPI -- first write after checkpoint)
+SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).found AS page_found;
+SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).will_init AS page_is_fpi;
+
+-- Page data should be BLCKSZ (8192 bytes) for an FPI
+SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).data_len AS page_data_len;
+
+-- ================================================================
+-- Test 6: Relation size tracking -- nblocks increases after extend
+-- ================================================================
+
+-- After insert, main fork should have at least 1 block
+SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) >= 1 AS nblocks_ge_1;
+
+-- Insert more data to force relation extension
+INSERT INTO strata_test SELECT i, repeat('x', 200) FROM generate_series(1, 500) i;
+
+-- Nblocks should have increased
+SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) > 1 AS nblocks_gt_1;
+
+-- Verify the actual PG-reported size matches
+SELECT pg_relation_size('strata_test') / 8192 AS pg_nblocks;
+SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) AS strata_nblocks;
+
+-- ================================================================
+-- Test 7: Multiple blocks are tracked
+-- ================================================================
+
+-- After 500 rows with 200-char payload, we should have multiple pages
+-- Check that block 1 also exists in the layer
+SELECT strata_open_layer_has_key(:spc, :db, :rel, 0, 1) AS block1_in_layer;
+
+-- ================================================================
+-- Test 8: CREATE INDEX creates index pages in the layer
+-- ================================================================
+CREATE INDEX strata_test_idx ON strata_test (id);
+
+-- Get index relation info
+SELECT c.reltablespace AS idx_spc,
+       d.oid AS idx_db,
+       c.relfilenode AS idx_rel
+FROM pg_class c, pg_database d
+WHERE c.relname = 'strata_test_idx'
+  AND d.datname = current_database() \gset
+
+-- Index should have relation size tracked
+SELECT strata_open_layer_relsize(:idx_spc, :idx_db, :idx_rel, 0) >= 1 AS index_has_blocks;
+
+-- Index block 0 (metapage) should be in the layer
+SELECT strata_open_layer_has_key(:idx_spc, :idx_db, :idx_rel, 0, 0) AS index_block0_in_layer;
+
+-- ================================================================
+-- Test 9: TRUNCATE updates relation size
+-- ================================================================
+TRUNCATE strata_test;
+
+-- After truncate, the relfilenode changes -- get new one
+SELECT c.relfilenode AS new_rel
+FROM pg_class c WHERE c.relname = 'strata_test' \gset
+
+-- The NEW relation should have nblocks = 0 (or very small)
+SELECT strata_open_layer_relsize(:spc, :db, :new_rel, 0) AS nblocks_after_truncate;
+
+-- ================================================================
+-- Test 10: Pool usage summary -- verify pool is being used for data
+-- ================================================================
+SELECT strata_pool_bytes_used() > :initial_pool_used AS pool_usage_grew;
+
+-- Report pool utilization percentage
+SELECT round(100.0 * strata_pool_bytes_used() / strata_pool_capacity(), 2) AS pool_pct_used;
+
+-- ================================================================
+-- Test 11: FSM fork tracking (fork = 1)
+-- ================================================================
+
+-- Create table and do operations that generate FSM
+CREATE TABLE strata_fsm_test (id int);
+INSERT INTO strata_fsm_test SELECT generate_series(1, 1000);
+DELETE FROM strata_fsm_test WHERE id > 500;
+VACUUM strata_fsm_test;
+
+SELECT c.reltablespace AS fsm_spc,
+       d.oid AS fsm_db,
+       c.relfilenode AS fsm_rel
+FROM pg_class c, pg_database d
+WHERE c.relname = 'strata_fsm_test'
+  AND d.datname = current_database() \gset
+
+-- FSM fork (forknum=1) should have a size entry after VACUUM
+SELECT strata_open_layer_relsize(:fsm_spc, :fsm_db, :fsm_rel, 1) >= 0 AS fsm_tracked;
+
+-- ================================================================
+-- Cleanup
+-- ================================================================
+DROP TABLE strata_test CASCADE;
+DROP TABLE strata_fsm_test;

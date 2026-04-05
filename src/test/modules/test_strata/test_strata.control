@@ -1,0 +1,4 @@
+comment = 'Test code for Strata layer store library'
+default_version = '1.0'
+module_pathname = '$libdir/test_strata'
+relocatable = true
