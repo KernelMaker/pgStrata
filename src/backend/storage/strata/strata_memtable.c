@@ -21,6 +21,23 @@
 /* Initial capacity for per-key version arrays */
 #define INITIAL_VERSIONS_CAPACITY	4
 
+#ifdef USE_ASSERT_CHECKING
+/*
+ * Debug flag: when true, force the version array alloc to fail on the
+ * next new-key Put.  The inject clears the flag so it fires exactly once.
+ *
+ * [Zhao] This is a plain BSS global, not shared memory, so each backend
+ * has its own copy.  A test setting the flag in its own process cannot
+ * affect the ingest worker or any other backend, and within the test's
+ * own process the flag is set immediately before an LWLock acquire with
+ * no intervening StrataMemTablePut caller, so no accidental trip is
+ * possible.  If future callers ever invoke StrataMemTablePut from a
+ * path that can interleave with a test (e.g. a signal handler), move
+ * the flag write inside the per-layer lock.
+ */
+bool strata_debug_fail_version_alloc = false;
+#endif
+
 /* ----------------------------------------------------------------
  *	Memory pool: simple bump allocator
  * ----------------------------------------------------------------
@@ -291,19 +308,22 @@ StrataMemTablePut(StrataMemTable *layer,
 		node->versions = (StrataLsnEntry *)
 			StrataMemPoolAlloc(layer->pool,
 							   sizeof(StrataLsnEntry) * node->max_versions);
+#ifdef USE_ASSERT_CHECKING
+		if (strata_debug_fail_version_alloc)
+		{
+			node->versions = NULL;
+			strata_debug_fail_version_alloc = false;
+		}
+#endif
 		if (node->versions == NULL)
 		{
 			/*
-			 * [TODO] Zhao: pool exhausted after rbt_insert created a new
-			 * node.  The node is now in the rbtree with max_versions > 0
-			 * but versions == NULL.  A subsequent Put for the same key
-			 * will skip the is_new block, find num_versions(0) <
-			 * max_versions, and dereference NULL at the append step.
-			 * Fix: reset max_versions to 0 here AND handle new_max == 0
-			 * in the grow branch below.  Rare case; requires pool
-			 * exhaustion between rbt_insert and the 32-byte version
-			 * array alloc.
+			 * [Zhao] Pool exhausted after rbt_insert created a new node.
+			 * Reset max_versions so the next Put for this key enters the
+			 * grow branch (num_versions >= max_versions) instead of
+			 * dereferencing NULL at the append step.
 			 */
+			node->max_versions = 0;
 			elog(WARNING, "strata inmem: pool exhausted for version array");
 			return -1;
 		}
@@ -314,7 +334,7 @@ StrataMemTablePut(StrataMemTable *layer,
 	if (node->num_versions >= node->max_versions)
 	{
 		/* Grow the array: allocate new, copy old */
-		int			new_max = node->max_versions * 2;
+		int			new_max = Max(node->max_versions * 2, INITIAL_VERSIONS_CAPACITY);
 		StrataLsnEntry *new_versions;
 
 		new_versions = (StrataLsnEntry *)

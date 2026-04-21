@@ -253,3 +253,24 @@ CREATE FUNCTION strata_layer_info(
 	OUT file_size bigint)
 	RETURNS SETOF record
 	AS 'MODULE_PATHNAME', 'test_strata_layer_info' LANGUAGE C STRICT;
+
+-- Return the current tslsn_max_xid visible in this backend.  Used by
+-- regression tests to verify cross-process visibility: the ingest
+-- worker accumulates the value, and every backend must observe the
+-- worker's running total via shared memory.
+CREATE FUNCTION strata_tslsn_get_max_xid()
+	RETURNS bigint STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_tslsn_get_max_xid' LANGUAGE C;
+
+-- Return next_xid from the ts-lsn index for a given timestamp.
+-- Companion to strata_ts_lsn_lookup() which returns only the LSN.
+CREATE FUNCTION strata_ts_lsn_lookup_xid(target timestamptz)
+	RETURNS bigint
+	AS 'MODULE_PATHNAME', 'test_strata_ts_lsn_lookup_xid' LANGUAGE C STRICT;
+
+-- Verify that a poisoned rbtree node (versions=NULL after pool
+-- exhaustion during a new-key Put) does not crash on the next Put
+-- for the same key (assert builds only; uses the debug inject flag).
+CREATE FUNCTION strata_memtable_poison_test()
+	RETURNS boolean STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_memtable_poison_test' LANGUAGE C;

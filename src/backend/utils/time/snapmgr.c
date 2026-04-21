@@ -361,6 +361,10 @@ GetTransactionSnapshot(void)
 Snapshot
 GetLatestSnapshot(void)
 {
+	/* Strata Time Travel: return the synthetic snapshot */
+	if (StrataTimeTravelActive())
+		return StrataTimeTravelSnapshot();
+
 	/*
 	 * We might be able to relax this, but nothing that could otherwise work
 	 * needs it.

@@ -40,10 +40,13 @@
 static const StrataKey TsLsnKeyMin = {{STRATA_SECTION_TSLSN, 0}};
 
 /*
- * Running max(xid+1) across all commits seen during ingest.
- * Single-threaded (WAL ingest is serialized), so no locking needed.
+ * tslsn_max_xid lives in StrataGlobal->tslsn_max_xid (shared memory)
+ * so it survives ingest worker crash-restart and is visible to all
+ * processes.  Declared pg_atomic_uint32: the single writer is the
+ * ingest worker (WAL ingest is serialized), but readers can be any
+ * backend, and atomic access guarantees torn-free reads and prevents
+ * the compiler from hoisting the load out of a polling loop.
  */
-static TransactionId tslsn_max_xid = FirstNormalTransactionId;
 
 
 /* ----------------------------------------------------------------
@@ -182,7 +185,7 @@ StrataTsLsnIngest(TimestampTz commit_time, XLogRecPtr commit_lsn,
 		return;
 
 	/* Update running max_xid from this commit's XIDs */
-	new_max = tslsn_max_xid;
+	new_max = pg_atomic_read_u32(&StrataGlobal->tslsn_max_xid);
 
 	if (TransactionIdIsNormal(commit_xid) && commit_xid >= new_max)
 		new_max = commit_xid + 1;
@@ -193,7 +196,7 @@ StrataTsLsnIngest(TimestampTz commit_time, XLogRecPtr commit_lsn,
 			new_max = subxacts[i] + 1;
 	}
 
-	tslsn_max_xid = new_max;
+	pg_atomic_write_u32(&StrataGlobal->tslsn_max_xid, new_max);
 
 	/* Build key and blob */
 	key = StrataTsLsnEntryKey(commit_time, commit_lsn);
@@ -386,6 +389,20 @@ StrataTsLsnIngestCount(void)
 
 
 /* ----------------------------------------------------------------
+ *	Observability
+ * ----------------------------------------------------------------
+ */
+
+TransactionId
+StrataTsLsnGetMaxXid(void)
+{
+	if (StrataGlobal == NULL)
+		return FirstNormalTransactionId;
+	return pg_atomic_read_u32(&StrataGlobal->tslsn_max_xid);
+}
+
+
+/* ----------------------------------------------------------------
  *	Startup: initialize max_xid from flushed layers
  * ----------------------------------------------------------------
  */
@@ -471,9 +488,9 @@ StrataTsLsnInitMaxXid(void)
 
 	if (state.found)
 	{
-		tslsn_max_xid = state.best_xid;
+		pg_atomic_write_u32(&StrataGlobal->tslsn_max_xid, state.best_xid);
 		elog(LOG, "strata: ts-lsn max_xid initialized from layers: %u",
-			 tslsn_max_xid);
+			 pg_atomic_read_u32(&StrataGlobal->tslsn_max_xid));
 	}
 	else
 		elog(LOG, "strata: ts-lsn max_xid initialized to default (no flushed entries)");

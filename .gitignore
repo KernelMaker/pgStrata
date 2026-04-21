@@ -43,3 +43,8 @@ lib*.pc
 /Release/
 /tmp_install/
 /portlock/
+dev/
+tmp_check/
+cscope.*
+cscope.sh
+tags

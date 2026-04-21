@@ -2407,3 +2407,100 @@ test_strata_ts_lsn_lookup(PG_FUNCTION_ARGS)
 	snprintf(lsn_buf, sizeof(lsn_buf), "%X/%X", LSN_FORMAT_ARGS(lsn));
 	PG_RETURN_TEXT_P(cstring_to_text(lsn_buf));
 }
+
+/*
+ * strata_tslsn_get_max_xid() -- return the current tslsn_max_xid
+ * visible in this backend process.
+ *
+ * Used by regression tests to verify that tslsn_max_xid is shared
+ * across processes.  The ingest worker is the sole writer; backends
+ * are read-only observers.  If the value were process-local, every
+ * backend would always see FirstNormalTransactionId (3) regardless
+ * of how many commits the worker has processed.
+ */
+PG_FUNCTION_INFO_V1(test_strata_tslsn_get_max_xid);
+
+Datum
+test_strata_tslsn_get_max_xid(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64((int64) StrataTsLsnGetMaxXid());
+}
+
+/*
+ * strata_ts_lsn_lookup_xid(timestamptz) -- resolve a timestamp to next_xid.
+ * Returns the next_xid stored in the ts-lsn blob, or NULL if not found.
+ *
+ * Companion to strata_ts_lsn_lookup() which returns only the LSN.
+ */
+PG_FUNCTION_INFO_V1(test_strata_ts_lsn_lookup_xid);
+
+Datum
+test_strata_ts_lsn_lookup_xid(PG_FUNCTION_ARGS)
+{
+	TimestampTz		target_ts = PG_GETARG_TIMESTAMPTZ(0);
+	XLogRecPtr		lsn;
+	TransactionId	next_xid;
+
+	if (!StrataTsLsnLookup(target_ts, &lsn, &next_xid))
+		PG_RETURN_NULL();
+
+	PG_RETURN_INT64((int64) next_xid);
+}
+
+/*
+ * strata_memtable_poison_test() -- verify that a poisoned rbtree node
+ * (versions == NULL after pool exhaustion) does not crash on the next Put.
+ *
+ * Uses strata_debug_fail_version_alloc to simulate pool exhaustion at the
+ * exact point where the version array is allocated for a new key.
+ *
+ * Returns true if the second Put completes without crashing.
+ */
+#ifdef USE_ASSERT_CHECKING
+extern bool strata_debug_fail_version_alloc;
+
+PG_FUNCTION_INFO_V1(test_strata_memtable_poison_test);
+
+Datum
+test_strata_memtable_poison_test(PG_FUNCTION_ARGS)
+{
+	StrataMemTable  *layer;
+	StrataKey		key;
+	int				rc;
+	char			dummy_data[8] = {0};
+	XLogRecPtr		lsn1 = 0x100;
+	XLogRecPtr		lsn2 = 0x200;
+
+	layer = StrataGetOpenLayer();
+	if (layer == NULL)
+		ereport(ERROR, (errmsg("strata: no open layer available")));
+
+	/* Use a dummy key that won't collide with real data */
+	key = StrataRelBlockKey(0, 0, 99999, 0, 0);
+
+	/* Put 1: set the debug flag so the version array alloc "fails" */
+	strata_debug_fail_version_alloc = true;
+
+	LWLockAcquire(&layer->lock, LW_EXCLUSIVE);
+	rc = StrataMemTablePut(layer, &key, lsn1,
+						   dummy_data, sizeof(dummy_data), false, false);
+	LWLockRelease(&layer->lock);
+
+	if (rc != -1)
+		ereport(ERROR,
+				(errmsg("poison test: expected Put to return -1, got %d", rc)));
+
+	/* Put 2: same key, flag already cleared by the inject code.
+	 * If the poisoned node is not handled, this dereferences NULL. */
+	LWLockAcquire(&layer->lock, LW_EXCLUSIVE);
+	rc = StrataMemTablePut(layer, &key, lsn2,
+						   dummy_data, sizeof(dummy_data), false, false);
+	LWLockRelease(&layer->lock);
+
+	if (rc != 0)
+		ereport(ERROR,
+				(errmsg("poison test: second Put failed with rc=%d", rc)));
+
+	PG_RETURN_BOOL(true);
+}
+#endif

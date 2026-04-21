@@ -158,6 +158,8 @@ StrataGlobalShmemInit(void)
 		ConditionVariableInit(&StrataGlobal->ingest_cv);
 		pg_atomic_init_u32(&StrataGlobal->tslsn_ingest_count, 0);
 		pg_atomic_init_u32(&StrataGlobal->next_layer_file_id, 1);
+		pg_atomic_init_u32(&StrataGlobal->tslsn_max_xid,
+						   FirstNormalTransactionId);
 
 		/* Initialize layer map */
 		StrataFileMapInit(&StrataGlobal->file_map);
@@ -739,7 +741,8 @@ StrataPersistIngestedLsn(void)
 			  O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY, 0600);
 	if (fd >= 0)
 	{
-		(void) write(fd, buf, len);
+		if (write(fd, buf, len) != len)
+			elog(WARNING, "strata: failed to write ingested_lsn file: %m");
 		pg_fsync(fd);
 		close(fd);
 	}

@@ -407,7 +407,30 @@ strata_heap_redo_update(char *page, XLogReaderState *reader,
 			}
 			else
 			{
-				/* Cross-page: reconstruct the old page */
+				/*
+				 * Cross-page: reconstruct the old page.
+				 *
+				 * [Zhao] Reentrancy note: the recursive StrataRedoApply
+				 * calls inside StrataReconstructPage overwrite the shared
+				 * redo_decode_buf.  This is safe because all pages in a
+				 * multi-block WAL record share the same raw record bytes
+				 * on their delta chains.  The old page's newest entry at
+				 * request_lsn is always this UPDATE's own block-1 delta
+				 * — the same raw bytes.  Since reconstruction processes
+				 * entries oldest-first, the final inner redo re-decodes
+				 * this same record, restoring redo_decode_buf identically.
+				 * The xlrec and recdata pointers remain valid after return.
+				 *
+				 * This extends to deeper recursion (3+ levels): if the
+				 * old page's chain contains an earlier cross-page UPDATE
+				 * with prefix/suffix, that redo triggers another level.
+				 * At each level the last entry is the caller's own WAL
+				 * record, so redo_decode_buf unwinds correctly on every
+				 * return.  The invariant relies on two properties:
+				 *   (a) reconstruction processes entries oldest-first,
+				 *   (b) WAL LSNs are unique, so the caller's block-1
+				 *       entry at request_lsn is always the newest.
+				 */
 				char		   *old_page_buf;
 				StrataKey		old_key;
 				StrataRedoContext old_ctx;

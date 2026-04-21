@@ -129,8 +129,8 @@ SELECT strata_open_layer_relsize(:spc, :db, :new_rel, 0) AS nblocks_after_trunca
 -- ================================================================
 SELECT strata_pool_bytes_used() > :initial_pool_used AS pool_usage_grew;
 
--- Report pool utilization percentage
-SELECT round(100.0 * strata_pool_bytes_used() / strata_pool_capacity(), 2) AS pool_pct_used;
+-- Report pool utilization percentage (check non-zero, exact value varies)
+SELECT round(100.0 * strata_pool_bytes_used() / strata_pool_capacity(), 2) > 0 AS pool_pct_nonzero;
 
 -- ================================================================
 -- Test 11: FSM fork tracking (fork = 1)
@@ -151,6 +151,62 @@ WHERE c.relname = 'strata_fsm_test'
 
 -- FSM fork (forknum=1) should have a size entry after VACUUM
 SELECT strata_open_layer_relsize(:fsm_spc, :fsm_db, :fsm_rel, 1) >= 0 AS fsm_tracked;
+
+-- ================================================================
+-- Test 12: tslsn_max_xid cross-process visibility
+-- ================================================================
+--
+-- The ingest worker maintains tslsn_max_xid as a running max of
+-- commit XIDs it has processed.  Backends must observe the worker's
+-- updates via shared memory, not a private per-process copy.
+--
+-- Capture the backend's view before and after generating new commits.
+-- If cross-process visibility is correct, the backend sees the
+-- worker's new updates; otherwise the value never changes.
+
+-- Snapshot before new commits
+SELECT strata_tslsn_get_max_xid() AS xid_before \gset
+
+-- Generate new commits that the ingest worker will process
+INSERT INTO strata_fsm_test SELECT generate_series(2000, 3000);
+INSERT INTO strata_fsm_test SELECT generate_series(3001, 4000);
+INSERT INTO strata_fsm_test SELECT generate_series(4001, 5000);
+
+-- Ensure ingestion is complete
+SELECT strata_wal_catch_up();
+
+-- Read again: did the backend see the ingest worker's update?
+-- With correct cross-process visibility the value must advance.
+SELECT strata_tslsn_get_max_xid() > :xid_before AS max_xid_advanced_after_ingest;
+
+-- ================================================================
+-- Test 13: memtable recovers from a poisoned rbtree node
+-- ================================================================
+--
+-- When a new-key Put fails to allocate its version array from the
+-- memory pool, the rbtree node is left with versions=NULL and
+-- max_versions=0.  A subsequent Put for the same key must not
+-- dereference NULL; it must take the grow branch and allocate a
+-- fresh version array.
+--
+-- The test uses a debug inject flag and is only meaningful in
+-- assert builds.  The CASE expression short-circuits on non-assert
+-- builds so the output row stays stable regardless of build flavor.
+SELECT CASE
+    WHEN current_setting('debug_assertions')::boolean
+    THEN strata_memtable_poison_test()
+    ELSE true
+END AS poisoned_node_recovery_works;
+
+-- ================================================================
+-- Test 14: ts-lsn blob round-trip (timestamp -> next_xid)
+-- ================================================================
+--
+-- After ingest catch-up, a floor-search with the current timestamp
+-- should return a non-NULL next_xid.  Exercises the encoding and
+-- decoding of the 4-byte next_xid blob stored alongside each
+-- ts-lsn entry.
+SELECT strata_ts_lsn_lookup_xid(now()) IS NOT NULL AS ts_lsn_blob_roundtrip;
 
 -- ================================================================
 -- Cleanup

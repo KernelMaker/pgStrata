@@ -115,4 +115,14 @@ extern int StrataTsLsnIngestCount(void);
  */
 extern void StrataTsLsnInitMaxXid(void);
 
+/*
+ * Return the current running max_xid.
+ *
+ * Reads the shared-memory value updated by the ingest worker as it
+ * processes XACT_COMMIT records.  The ingest worker is the sole
+ * writer; any backend that calls this should observe the worker's
+ * accumulated value across process boundaries.
+ */
+extern TransactionId StrataTsLsnGetMaxXid(void);
+
 #endif							/* STRATA_TSLSN_H */

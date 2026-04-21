@@ -86,6 +86,16 @@ typedef struct StrataGlobalState
 	/* Layer map: index over all layers */
 	StrataFileMap file_map;
 
+	/*
+	 * [Zhao] persisted_lsn and ingested_lsn are read by backends without
+	 * locks (e.g. StrataGetRetentionLsn, StrataWaitForIngest).  This is
+	 * safe on x86-64: aligned 64-bit loads/stores are hardware-atomic,
+	 * x86 TSO guarantees store-visibility order, and every unlocked read
+	 * site is separated from the next by an opaque function call (CV
+	 * sleep, elog, etc.) that acts as a compiler barrier.  If pgStrata
+	 * ever targets 32-bit, convert these to pg_atomic_uint64.
+	 */
+
 	/* WAL retention: don't recycle WAL before this LSN */
 	XLogRecPtr	persisted_lsn;
 
@@ -166,6 +176,17 @@ typedef struct StrataGlobalState
 
 	/* Counter of ts-lsn entries ingested (for diagnostics / tests) */
 	pg_atomic_uint32 tslsn_ingest_count;
+
+	/*
+	 * Running max(xid+1) across all commits seen during ingest.
+	 *
+	 * Written by the ingest worker (single-writer), read by backends
+	 * via StrataTsLsnGetMaxXid().  Must be in shared memory so the
+	 * value survives ingest worker crash-restart and is visible to
+	 * all processes.  Atomic so readers never observe a torn value
+	 * and the compiler cannot hoist the load out of a polling loop.
+	 */
+	pg_atomic_uint32 tslsn_max_xid;
 
 	/*
 	 * Pool memory follows this struct in shared memory.
