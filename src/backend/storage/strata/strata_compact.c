@@ -649,7 +649,7 @@ StrataCompactL0ToL1(void)
 		desc.key_end = key_end_exclusive;
 		desc.lsn_start = out->lsn_start;
 		desc.lsn_end = out->lsn_end;
-		desc.is_l1 = true;
+		desc.kind = STRATA_LAYER_L1;
 		desc.timeline_id = RootStrataTimelineId;
 		desc.file_size = out->bytes_written;
 		strlcpy(desc.filepath, out->final_filepath, MAXPGPATH);

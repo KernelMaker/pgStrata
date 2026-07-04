@@ -12552,9 +12552,9 @@
   descr => 'strata storage engine runtime status',
   proname => 'pg_strata_status', provolatile => 'v',
   prorettype => 'record', proargtypes => '',
-  proallargtypes => '{bool,pg_lsn,pg_lsn,int8,int8,int4,int4,int4,int4,int4,int4,int4,bool,int4}',
-  proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
-  proargnames => '{enabled,ingested_lsn,persisted_lsn,active_pool_used_bytes,active_pool_size_bytes,num_frozen_pools,flush_queue_count,num_l0_layers,num_l1_layers,ingest_worker_pid,flush_worker_pid,compact_worker_pid,compaction_in_progress,pending_deletions}',
+  proallargtypes => '{bool,pg_lsn,pg_lsn,int8,int8,int4,int4,int4,int4,int4,int4,int4,bool,int4,int4}',
+  proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
+  proargnames => '{enabled,ingested_lsn,persisted_lsn,active_pool_used_bytes,active_pool_size_bytes,num_frozen_pools,flush_queue_count,num_l0_layers,num_l1_layers,ingest_worker_pid,flush_worker_pid,compact_worker_pid,compaction_in_progress,pending_deletions,num_image_layers}',
   prosrc => 'pg_strata_status' },
 
 ]

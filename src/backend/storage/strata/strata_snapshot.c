@@ -132,6 +132,11 @@ strata_copy_snapshot(StrataSnapshot *snap)
 	if (map->num_l1 > 0)
 		memcpy(snap->l1_layers, map->l1_layers,
 			   sizeof(StrataLayerDesc) * map->num_l1);
+
+	snap->num_images = map->num_images;
+	if (map->num_images > 0)
+		memcpy(snap->image_layers, map->image_layers,
+			   sizeof(StrataLayerDesc) * map->num_images);
 }
 
 /*

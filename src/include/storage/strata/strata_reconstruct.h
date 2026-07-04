@@ -86,6 +86,14 @@ typedef int (*StrataRedoFn)(char *page,
  */
 extern PGDLLIMPORT bool StrataReconstructRedoFailed;
 
+/*
+ * Per-backend diagnostic: the image floor LSN the last
+ * StrataReconstructPage call used, or InvalidXLogRecPtr when the walk
+ * ran without a floor (no covering image contained the key, or the walk
+ * completed on entries above the floor without needing the image base).
+ */
+extern PGDLLIMPORT XLogRecPtr StrataReconstructLastFloorLsn;
+
 extern bool StrataReconstructPage(const StrataKey *key,
 								  XLogRecPtr lsn,
 								  char *page_buffer,

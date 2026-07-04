@@ -50,6 +50,10 @@ typedef struct StrataSnapshot
 	StrataLayerDesc		l1_layers[STRATA_MAX_L1_LAYERS];
 	int					num_l1;
 
+	/* Image layers, sorted by (key_start, lsn_start) ascending */
+	StrataLayerDesc		image_layers[STRATA_MAX_IMAGE_LAYERS];
+	int					num_images;
+
 	/* --- reader reference counting (atomic, lock-free) --- */
 	pg_atomic_uint32	refcount;
 } StrataSnapshot;

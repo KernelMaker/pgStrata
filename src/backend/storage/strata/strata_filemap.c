@@ -20,6 +20,7 @@ StrataFileMapInit(StrataFileMap *map)
 	memset(map, 0, sizeof(StrataFileMap));
 	map->num_l0 = 0;
 	map->num_l1 = 0;
+	map->num_images = 0;
 	map->num_frozen = 0;
 	map->memtable = NULL;
 }
@@ -27,8 +28,11 @@ StrataFileMapInit(StrataFileMap *map)
 /*
  * Insert a layer descriptor into the appropriate array.
  *
- * L0 (is_l1 = false): sorted by lsn_end descending (newest first).
- * L1 (is_l1 = true):  sorted by key_start ascending (for key-range lookup).
+ * L0:    sorted by lsn_end descending (newest first).
+ * L1:    sorted by key_start ascending (for key-range lookup).
+ * Image: sorted by (key_start, lsn_start) ascending.  Unlike L1s,
+ *        image key ranges from different generations may overlap, so
+ *        lookups scan all covering entries.
  */
 void
 StrataFileMapInsert(StrataFileMap *map, const StrataLayerDesc *desc)
@@ -36,7 +40,41 @@ StrataFileMapInsert(StrataFileMap *map, const StrataLayerDesc *desc)
 	int		i;
 	int		insert_pos;
 
-	if (desc->is_l1)
+	if (desc->kind == STRATA_LAYER_IMAGE)
+	{
+		if (map->num_images >= STRATA_MAX_IMAGE_LAYERS)
+		{
+			elog(WARNING, "strata layer map: maximum image layers (%d) reached",
+				 STRATA_MAX_IMAGE_LAYERS);
+			return;
+		}
+
+		insert_pos = map->num_images;
+		for (i = 0; i < map->num_images; i++)
+		{
+			int		cmp = StrataKeyCmp(&desc->key_start,
+									   &map->image_layers[i].key_start);
+
+			if (cmp < 0 ||
+				(cmp == 0 &&
+				 desc->lsn_start <= map->image_layers[i].lsn_start))
+			{
+				insert_pos = i;
+				break;
+			}
+		}
+
+		if (insert_pos < map->num_images)
+		{
+			memmove(&map->image_layers[insert_pos + 1],
+					&map->image_layers[insert_pos],
+					sizeof(StrataLayerDesc) * (map->num_images - insert_pos));
+		}
+
+		map->image_layers[insert_pos] = *desc;
+		map->num_images++;
+	}
+	else if (desc->kind == STRATA_LAYER_L1)
 	{
 		/* L1: sorted by key_start ascending */
 		if (map->num_l1 >= STRATA_MAX_L1_LAYERS)
@@ -131,6 +169,22 @@ StrataFileMapRemove(StrataFileMap *map, const char *filepath)
 						sizeof(StrataLayerDesc) * (map->num_l1 - i - 1));
 			}
 			map->num_l1--;
+			return;
+		}
+	}
+
+	/* Search image layers */
+	for (i = 0; i < map->num_images; i++)
+	{
+		if (strcmp(map->image_layers[i].filepath, filepath) == 0)
+		{
+			if (i < map->num_images - 1)
+			{
+				memmove(&map->image_layers[i],
+						&map->image_layers[i + 1],
+						sizeof(StrataLayerDesc) * (map->num_images - i - 1));
+			}
+			map->num_images--;
 			return;
 		}
 	}

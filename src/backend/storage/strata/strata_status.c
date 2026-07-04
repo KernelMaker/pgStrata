@@ -21,7 +21,7 @@
 #include "utils/pg_lsn.h"
 #include "storage/strata/strata_global.h"
 
-#define PG_STRATA_STATUS_COLS	14
+#define PG_STRATA_STATUS_COLS	15
 
 Datum		pg_strata_status(PG_FUNCTION_ARGS);
 
@@ -111,6 +111,10 @@ pg_strata_status(PG_FUNCTION_ARGS)
 		/* Column 13: pending file deletions */
 		values[13] = Int32GetDatum(StrataGlobal->num_pending_deletions);
 		nulls[13] = false;
+
+		/* Column 14: image layer count */
+		values[14] = Int32GetDatum(StrataGlobal->file_map.num_images);
+		nulls[14] = false;
 	}
 
 	htup = heap_form_tuple(tupdesc, values, nulls);

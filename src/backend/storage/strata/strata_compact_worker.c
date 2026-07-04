@@ -26,6 +26,7 @@
 #include "storage/strata/strata_compact.h"
 #include "storage/strata/strata_compact_worker.h"
 #include "storage/strata/strata_global.h"
+#include "storage/strata/strata_image.h"
 #include "tcop/tcopprot.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
@@ -100,6 +101,13 @@ StrataCompactWorkerMain(Datum main_arg)
 			/* Loop immediately; more L0 may have accumulated during compaction */
 			continue;
 		}
+
+		/*
+		 * No compaction pending: run the image generation pass.  It
+		 * gates itself on WAL distance and yields back here when L0
+		 * layers pile up, so compaction always takes priority.
+		 */
+		StrataImageCheckAndGenerate(false);
 
 		/* Nothing to do: sleep until signaled or timeout */
 		(void) WaitLatch(MyLatch,

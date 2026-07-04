@@ -2199,12 +2199,23 @@ StrataRedoApply(char *page,
 static void
 strata_redo_ensure_init(void)
 {
+	MemoryContext oldcxt;
+
 	if (redo_reader != NULL)
 		return;
 
+	/*
+	 * The reader lives for the whole backend, but the first reconstruction
+	 * can happen inside query execution (e.g. read verification), where
+	 * CurrentMemoryContext is per-query.  Allocate in TopMemoryContext so
+	 * the reader and its internal buffers (errormsg_buf, readRecordBuf)
+	 * do not become dangling when that query's context is destroyed.
+	 */
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	redo_reader = XLogReaderAllocate(wal_segment_size, NULL,
 									XL_ROUTINE(.segment_close = strata_redo_segment_close),
 									NULL);
+	MemoryContextSwitchTo(oldcxt);
 	if (redo_reader == NULL)
 		elog(ERROR, "strata redo: failed to allocate XLogReaderState");
 

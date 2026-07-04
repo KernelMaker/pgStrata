@@ -52,6 +52,9 @@ struct StrataDeltaLayerWriter
 	uint32		num_keys;
 	StrataKey	last_key;
 	bool		has_last_key;
+
+	/* Summary layer_kind (STRATA_LAYER_FILE_DELTA unless SetImageKind) */
+	uint32		layer_kind;
 };
 
 /*
@@ -208,6 +211,12 @@ StrataDeltaLayerWriterSetRanges(StrataDeltaLayerWriter *writer,
 	writer->lsn_end = lsn_end;
 }
 
+void
+StrataDeltaLayerWriterSetImageKind(StrataDeltaLayerWriter *writer)
+{
+	writer->layer_kind = STRATA_LAYER_FILE_IMAGE;
+}
+
 int
 StrataDeltaLayerWriterFinish(StrataDeltaLayerWriter *writer)
 {
@@ -250,6 +259,7 @@ StrataDeltaLayerWriterFinish(StrataDeltaLayerWriter *writer)
 	summary.index_root_blk = index_root_blk;
 	summary.num_entries = writer->num_entries;
 	summary.num_keys = writer->num_keys;
+	summary.layer_kind = writer->layer_kind;
 
 	memset(summary_block, 0, BLCKSZ);
 	memcpy(summary_block, &summary, sizeof(summary));

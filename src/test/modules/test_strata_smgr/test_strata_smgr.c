@@ -52,7 +52,10 @@
 #include "storage/strata/strata_meta_ingest.h"
 #include "storage/strata/strata_timetravel.h"
 #include "storage/strata/strata_compact.h"
+#include "storage/strata/strata_image.h"
 #include "storage/strata/strata_verify.h"
+#include "common/hashfn.h"
+#include "utils/pg_lsn.h"
 
 PG_MODULE_MAGIC;
 
@@ -2623,4 +2626,114 @@ test_strata_verify_read_page(PG_FUNCTION_ARGS)
 	pfree(page_copy);
 
 	PG_RETURN_BOOL(result);
+}
+
+/*
+ * strata_image_generate() -- run one image generation pass, bypassing
+ * the WAL-distance gate.  Returns the number of image files created.
+ */
+PG_FUNCTION_INFO_V1(test_strata_image_generate);
+
+Datum
+test_strata_image_generate(PG_FUNCTION_ARGS)
+{
+	if (!strata_enabled || StrataGlobal == NULL)
+		PG_RETURN_INT32(0);
+
+	PG_RETURN_INT32(StrataImageCheckAndGenerate(true));
+}
+
+/*
+ * strata_image_count() -- number of image layers registered.
+ */
+PG_FUNCTION_INFO_V1(test_strata_image_count);
+
+Datum
+test_strata_image_count(PG_FUNCTION_ARGS)
+{
+	if (!strata_enabled || StrataGlobal == NULL)
+		PG_RETURN_INT32(0);
+
+	PG_RETURN_INT32(StrataGlobal->file_map.num_images);
+}
+
+/*
+ * strata_page_checksum(spc, db, rel, fork, blkno, lsn)
+ *
+ * Reconstruct a page from strata layers at the given LSN and return
+ * (valid, checksum, floor_lsn).  The checksum covers all BLCKSZ bytes,
+ * so two reconstructions of the same page state must agree bit-exactly
+ * whether or not an image floor was used; floor_lsn reports the image
+ * LSN the walk used (NULL when it ran on deltas alone).
+ */
+PG_FUNCTION_INFO_V1(test_strata_page_checksum);
+
+Datum
+test_strata_page_checksum(PG_FUNCTION_ARGS)
+{
+	Oid			spc = PG_GETARG_OID(0);
+	Oid			db = PG_GETARG_OID(1);
+	Oid			rel = PG_GETARG_OID(2);
+	int			fork = PG_GETARG_INT32(3);
+	int			blkno = PG_GETARG_INT32(4);
+	XLogRecPtr	lsn = PG_GETARG_LSN(5);
+	StrataKey	key;
+	char		page_buf[BLCKSZ];
+	bool		ok;
+	TupleDesc	tupdesc;
+	Datum		values[3];
+	bool		nulls[3];
+	HeapTuple	tuple;
+
+	tupdesc = CreateTemplateTupleDesc(3);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "valid", BOOLOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "checksum", INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "floor_lsn", PG_LSNOID, -1, 0);
+	tupdesc = BlessTupleDesc(tupdesc);
+
+	memset(nulls, false, sizeof(nulls));
+	memset(values, 0, sizeof(values));
+	values[0] = BoolGetDatum(false);
+	nulls[1] = true;
+	nulls[2] = true;
+
+	if (!strata_enabled || StrataGlobal == NULL)
+	{
+		tuple = heap_form_tuple(tupdesc, values, nulls);
+		PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+	}
+
+	key = StrataRelBlockKey(spc, db, rel, (ForkNumber) fork,
+							(BlockNumber) blkno);
+
+	{
+		StrataRedoContext	redo_ctx;
+
+		redo_ctx.spcOid = spc;
+		redo_ctx.dbOid = db;
+		redo_ctx.relNumber = rel;
+		redo_ctx.forknum = (ForkNumber) fork;
+		redo_ctx.blkno = (BlockNumber) blkno;
+		redo_ctx.request_lsn = lsn;
+
+		ok = StrataReconstructPage(&key, lsn, page_buf,
+								   StrataRedoApply, &redo_ctx);
+	}
+
+	if (ok)
+	{
+		values[0] = BoolGetDatum(true);
+		values[1] = Int64GetDatum((int64) hash_bytes_extended(
+									  (const unsigned char *) page_buf,
+									  BLCKSZ, 0));
+		nulls[1] = false;
+		if (!XLogRecPtrIsInvalid(StrataReconstructLastFloorLsn))
+		{
+			values[2] = LSNGetDatum(StrataReconstructLastFloorLsn);
+			nulls[2] = false;
+		}
+	}
+
+	tuple = heap_form_tuple(tupdesc, values, nulls);
+	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
 }

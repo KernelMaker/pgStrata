@@ -43,9 +43,18 @@ typedef struct StrataDeltaLayerSummary
 	uint32		index_root_blk;
 	uint32		num_entries;
 	uint32		num_keys;
-	uint64		reserved[8];		/* 64 bytes reserved */
+	uint32		layer_kind;			/* STRATA_LAYER_FILE_DELTA / _IMAGE */
+	uint32		pad2;				/* alignment padding */
+	uint64		reserved[7];		/* 56 bytes reserved */
 	uint32		checksum;			/* CRC32 of the file */
 } StrataDeltaLayerSummary;
+
+/*
+ * Summary layer_kind values.  Zero means delta so that files written
+ * before the field existed (reserved bytes were zeroed) read correctly.
+ */
+#define STRATA_LAYER_FILE_DELTA		0
+#define STRATA_LAYER_FILE_IMAGE		1
 
 /*
  * ValueRef encoding:
@@ -129,6 +138,12 @@ extern void StrataDeltaLayerWriterSetRanges(StrataDeltaLayerWriter *writer,
 											XLogRecPtr lsn_start,
 											XLogRecPtr lsn_end);
 
+/*
+ * Mark the file being written as an image layer (one BLCKSZ page image
+ * per key at a single LSN).  Recorded in the summary's layer_kind field.
+ */
+extern void StrataDeltaLayerWriterSetImageKind(StrataDeltaLayerWriter *writer);
+
 extern int	StrataDeltaLayerWriterFinish(StrataDeltaLayerWriter *writer);
 extern void StrataDeltaLayerWriterAbort(StrataDeltaLayerWriter *writer);
 
@@ -157,7 +172,11 @@ extern int	StrataDeltaLayerReaderOpen(StrataDeltaLayerReader *reader,
 extern void StrataDeltaLayerReaderClose(StrataDeltaLayerReader *reader);
 
 /*
- * Search for the latest entry for (key, lsn) where entry_lsn <= lsn.
+ * Exact-match search for the entry at (key, lsn).
+ *
+ * The B-tree lookup matches the full 26-byte delta key, so the entry
+ * must exist at exactly this LSN.  Callers that need "latest entry at
+ * or below an LSN" use StrataDeltaLayerCollect instead.
  *
  * Returns true if found. If found, *valueref contains the ValueRef
  * (use StrataValueRefGetOffset/GetWillInit to decode).

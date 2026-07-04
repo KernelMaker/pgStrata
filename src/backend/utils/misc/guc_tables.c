@@ -3941,6 +3941,41 @@ struct config_int ConfigureNamesInt[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"strata_image_creation_threshold", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Delta layer stack height per key partition that triggers image layer creation."),
+			gettext_noop("0 disables image layer generation. Lower values bound "
+						 "reconstruction chains more aggressively at the cost of "
+						 "extra background writes."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_image_creation_threshold,
+		3, 0, 1000,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_image_check_distance_mb", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("WAL megabytes persisted between image layer trigger evaluations."),
+			gettext_noop("0 selects the default of twice strata_pool_size_mb."),
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_MB
+		},
+		&strata_image_check_distance_mb,
+		0, 0, 1048576,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_image_preempt_l0", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Number of L0 layer files at which image generation yields to compaction."),
+			gettext_noop("0 selects the default of three times strata_l0_compaction_trigger."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_image_preempt_l0,
+		0, 0, 10000,
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, 0, 0, 0, NULL, NULL, NULL

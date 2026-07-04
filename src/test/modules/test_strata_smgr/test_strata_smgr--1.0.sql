@@ -290,3 +290,23 @@ CREATE FUNCTION strata_snapshot_stale_reader_test()
 CREATE FUNCTION strata_verify_read_page(relid oid, blkno int, inject boolean)
 	RETURNS boolean STRICT
 	AS 'MODULE_PATHNAME', 'test_strata_verify_read_page' LANGUAGE C;
+
+-- Run one image generation pass, bypassing the WAL-distance gate.
+-- Returns the number of image layer files created.
+CREATE FUNCTION strata_image_generate()
+	RETURNS integer STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_image_generate' LANGUAGE C;
+
+-- Return the number of image layers registered in the layer map.
+CREATE FUNCTION strata_image_count()
+	RETURNS integer STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_image_count' LANGUAGE C;
+
+-- Reconstruct a page at the given LSN and return a checksum over all
+-- BLCKSZ bytes plus the image floor LSN the walk used (NULL when the
+-- reconstruction ran on deltas alone).
+CREATE FUNCTION strata_page_checksum(
+	spc oid, db oid, rel oid, fork int, blkno int, lsn pg_lsn,
+	OUT valid boolean, OUT checksum bigint, OUT floor_lsn pg_lsn)
+	RETURNS record
+	AS 'MODULE_PATHNAME', 'test_strata_page_checksum' LANGUAGE C STRICT;

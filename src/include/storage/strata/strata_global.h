@@ -160,6 +160,20 @@ typedef struct StrataGlobalState
 	XLogRecPtr	last_retention_lsn;			/* last retention LSN applied */
 
 	/*
+	 * Image generation state (compact worker only).
+	 *
+	 * last_image_check_lsn gates trigger evaluation (persisted in the
+	 * layer manifest so the gate survives restarts).  The resume key
+	 * marks where a preempted generation pass left off; it is
+	 * process-lifetime state only — after a restart the trigger
+	 * recomputation regenerates whatever is missing, since images are
+	 * derived data.  All fields are modified under global_lock.
+	 */
+	XLogRecPtr	last_image_check_lsn;
+	StrataKey	image_resume_key;
+	bool		image_resume_valid;
+
+	/*
 	 * Deferred file deletion: old layer files that can't be deleted
 	 * until all Snapshots referencing them have drained.
 	 */
@@ -205,6 +219,9 @@ extern char *strata_travel_time;		/* Time Travel target timestamp */
 extern int	strata_l0_compaction_trigger;	/* L0 count that triggers compaction */
 extern int	strata_target_file_size_mb;		/* max L1 file size before splitting */
 extern char *strata_retention_period;		/* retention window (interval string) */
+extern int	strata_image_creation_threshold;	/* delta stack height that triggers reimaging */
+extern int	strata_image_check_distance_mb;		/* WAL MB between image-trigger evaluations */
+extern int	strata_image_preempt_l0;			/* L0 count at which image generation yields */
 
 /*
  * Per-backend work buffers: preallocated page-sized scratch buffers

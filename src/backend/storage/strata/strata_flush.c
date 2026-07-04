@@ -401,7 +401,7 @@ StrataFlushFrozenLayer(StrataPoolSlot *slot)
 	desc.key_end = StrataKeyMax;
 	desc.lsn_start = old_layer->start_lsn;
 	desc.lsn_end = old_layer->end_lsn;
-	desc.is_l1 = false;			/* flush output = L0 */
+	desc.kind = STRATA_LAYER_L0;	/* flush output */
 	desc.timeline_id = RootStrataTimelineId;
 	strlcpy(desc.filepath, layer_filepath, MAXPGPATH);
 

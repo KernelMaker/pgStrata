@@ -24,6 +24,9 @@
 /* Per-backend flag: set when StrataReconstructPage returns false due to redo failure */
 bool		StrataReconstructRedoFailed = false;
 
+/* Per-backend diagnostic: image floor LSN used by the last reconstruction */
+XLogRecPtr	StrataReconstructLastFloorLsn = InvalidXLogRecPtr;
+
 void
 StrataReconstructStateInit(StrataReconstructState *state)
 {
@@ -93,12 +96,16 @@ reconstruct_add_record(StrataReconstructState *state,
  * Iterates the versions array from newest to oldest, adding each record
  * to the reconstruction state, until a will_init entry is found (which
  * marks the state as complete).
+ *
+ * Entries at lsn <= floor_lsn are skipped: an image layer at floor_lsn
+ * supplies the page state below that point.
  */
 static void
 collect_from_inmem_all(StrataReconstructState *state,
 					   StrataMemTable *layer,
 					   const StrataKey *key,
-					   XLogRecPtr lsn)
+					   XLogRecPtr lsn,
+					   XLogRecPtr floor_lsn)
 {
 	StrataLsnEntry *versions;
 	int				nversions;
@@ -143,6 +150,9 @@ collect_from_inmem_all(StrataReconstructState *state,
 		bool		is_image = StrataMemTableEntryGetIsImage(entry);
 		char	   *buf;
 
+		if (entry_lsn <= floor_lsn)
+			break;				/* image floor covers everything below */
+
 		if (len > 0)
 		{
 			buf = palloc(len);
@@ -172,12 +182,16 @@ collect_from_inmem_all(StrataReconstructState *state,
  *
  * Uses StrataDeltaLayerCollect to find all entries for the given key
  * with LSN <= requested LSN, rather than just doing exact-match search.
+ *
+ * Entries at lsn <= floor_lsn are skipped: an image layer at floor_lsn
+ * supplies the page state below that point.
  */
 static void
 collect_from_delta(StrataReconstructState *state,
 				   StrataLayerDesc *ld,
 				   const StrataKey *key,
-				   XLogRecPtr lsn)
+				   XLogRecPtr lsn,
+				   XLogRecPtr floor_lsn)
 {
 	StrataDeltaLayerReader reader;
 	StrataDeltaCollectResult collected;
@@ -200,6 +214,9 @@ collect_from_delta(StrataReconstructState *state,
 		bool		is_image = StrataValueRefGetIsImage(collected.entries[i].valueref);
 		int			data_len;
 		char	   *buf;
+
+		if (collected.entries[i].lsn <= floor_lsn)
+			break;				/* image floor covers everything below */
 
 		/* Two-pass read: first get length, then allocate and read */
 		data_len = StrataDeltaLayerReadBlob(&reader, offset, NULL, 0);
@@ -240,10 +257,14 @@ StrataReconstructPage(const StrataKey *key,
 {
 	StrataReconstructState state;
 	StrataSnapshot *snap;
+	XLogRecPtr	floor_lsn = InvalidXLogRecPtr;
+	XLogRecPtr	used_floor_lsn = InvalidXLogRecPtr;
+	char	   *floor_image = NULL;
 	int			start_idx;
 	int			i;
 
 	StrataReconstructRedoFailed = false;
+	StrataReconstructLastFloorLsn = InvalidXLogRecPtr;
 
 	StrataReconstructStateInit(&state);
 	memset(page_buffer, 0, BLCKSZ);
@@ -258,10 +279,85 @@ StrataReconstructPage(const StrataKey *key,
 	 */
 	snap = StrataAcquireSnapshot();
 
+	/*
+	 * Image floor: if the newest image layer covering this key at or
+	 * below the request LSN actually contains the key, its page image
+	 * replaces everything at lsn <= lsn_img, so the delta walk can skip
+	 * all older layers and entries.
+	 *
+	 * The floor is established per key, not per key range: a covering
+	 * image may lack the key (it did not exist at lsn_img, or its chain
+	 * could not be reconstructed at generation time), in which case the
+	 * key's older deltas are still required and no floor applies.  Only
+	 * relation and SLRU block keys are materialized in image layers.
+	 * If the image bytes cannot be read, reconstruct from the full delta
+	 * chain instead — correct, just slower — and let the WARNING from
+	 * the reader surface the damaged file.
+	 */
+	if (snap->num_images > 0 &&
+		(StrataKeyIsRelBlockKey(key) || StrataKeyIsSlruBlockKey(key)))
+	{
+		StrataLayerDesc *best = NULL;
+
+		for (i = 0; i < snap->num_images; i++)
+		{
+			StrataLayerDesc *img = &snap->image_layers[i];
+
+			if (img->lsn_start > lsn)
+				continue;
+			if (StrataKeyCmp(key, &img->key_start) < 0 ||
+				StrataKeyCmp(key, &img->key_end) >= 0)
+				continue;
+			if (best == NULL || img->lsn_start > best->lsn_start)
+				best = img;
+		}
+
+		if (best != NULL)
+		{
+			StrataDeltaLayerReader reader;
+			uint64		valueref;
+
+			if (StrataDeltaLayerReaderOpen(&reader, best->filepath) == 0)
+			{
+				/*
+				 * Every image entry is stored at exactly the layer's
+				 * lsn_img, so search at that LSN: the underlying B-tree
+				 * lookup is an exact (key, lsn) match.
+				 */
+				if (StrataDeltaLayerSearch(&reader, key, best->lsn_start,
+										   &valueref))
+				{
+					uint64	offset = StrataValueRefGetOffset(valueref);
+					int		data_len;
+
+					data_len = StrataDeltaLayerReadBlob(&reader, offset,
+														NULL, 0);
+					if (data_len == BLCKSZ)
+					{
+						floor_image = palloc(BLCKSZ);
+						if (StrataDeltaLayerReadBlob(&reader, offset,
+													 floor_image,
+													 BLCKSZ) == BLCKSZ)
+							floor_lsn = best->lsn_start;
+						else
+						{
+							pfree(floor_image);
+							floor_image = NULL;
+						}
+					}
+					else if (data_len >= 0)
+						elog(WARNING, "strata reconstruct: image entry has unexpected length %d in \"%s\"",
+							 data_len, best->filepath);
+				}
+				StrataDeltaLayerReaderClose(&reader);
+			}
+		}
+	}
+
 	/* Check in-memory layers: collect ALL matching entries */
 	if (snap->memtable != NULL)
 	{
-		collect_from_inmem_all(&state, snap->memtable, key, lsn);
+		collect_from_inmem_all(&state, snap->memtable, key, lsn, floor_lsn);
 		if (state.complete)
 		{
 			StrataReleaseSnapshot(snap);
@@ -271,15 +367,13 @@ StrataReconstructPage(const StrataKey *key,
 
 	for (i = snap->num_frozen - 1; i >= 0 && !state.complete; i--)
 	{
-		collect_from_inmem_all(&state, snap->frozen_memtables[i], key, lsn);
+		collect_from_inmem_all(&state, snap->frozen_memtables[i], key, lsn,
+							   floor_lsn);
 	}
 
 	/*
 	 * Check L0 on-disk layers (must search all; full key range overlap).
-	 *
-	 * All on-disk layers are delta layers.  If image layers are added in the
-	 * future, check ld->is_delta here and call a collect_from_image() path
-	 * that sets state.complete when the key is found (stop-point semantics).
+	 * Layers entirely at or below the image floor are skipped.
 	 */
 	for (i = 0; i < snap->num_l0 && !state.complete; i++)
 	{
@@ -287,11 +381,13 @@ StrataReconstructPage(const StrataKey *key,
 
 		if (ld->lsn_start > lsn)
 			continue;
+		if (ld->lsn_end <= floor_lsn)
+			continue;
 		if (StrataKeyCmp(key, &ld->key_start) < 0 ||
 			StrataKeyCmp(key, &ld->key_end) >= 0)
 			continue;
 
-		collect_from_delta(&state, ld, key, lsn);
+		collect_from_delta(&state, ld, key, lsn, floor_lsn);
 	}
 
 	/* Check L1 on-disk layers (at most one partition covers this key) */
@@ -306,13 +402,32 @@ StrataReconstructPage(const StrataKey *key,
 		if (ld->lsn_start > lsn)
 			break;		/* L1 sorted by key, this is the only match */
 
-		collect_from_delta(&state, ld, key, lsn);
+		if (ld->lsn_end > floor_lsn)
+			collect_from_delta(&state, ld, key, lsn, floor_lsn);
 		break;			/* L1 partitions don't overlap */
 	}
 
 	StrataReleaseSnapshot(snap);
 
 reconstruct:
+	/*
+	 * The image floor is the oldest record: it is a full page image
+	 * (will_init) at floor_lsn, so it completes the state and becomes
+	 * the base for the deltas collected above it.  If the walk already
+	 * completed on a newer will_init entry, the image is unused.
+	 */
+	if (!state.complete && floor_image != NULL)
+	{
+		reconstruct_add_record(&state, floor_lsn, floor_image, BLCKSZ,
+							   true, true);
+		used_floor_lsn = floor_lsn;
+	}
+	if (floor_image != NULL)
+	{
+		pfree(floor_image);
+		floor_image = NULL;
+	}
+
 	/*
 	 * Phase 2: Reconstruct the page from collected entries.
 	 */
@@ -472,5 +587,11 @@ apply_deltas:
 	}
 
 	StrataReconstructStateFree(&state);
+
+	/*
+	 * Record the floor after the apply loop: the redo callback can
+	 * recurse into StrataReconstructPage, which resets the diagnostic.
+	 */
+	StrataReconstructLastFloorLsn = used_floor_lsn;
 	return true;
 }

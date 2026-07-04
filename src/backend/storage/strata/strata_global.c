@@ -47,6 +47,9 @@ char   *strata_travel_time = NULL;		/* Time Travel target timestamp */
 int		strata_l0_compaction_trigger = 4;	/* L0 count threshold for compaction */
 int		strata_target_file_size_mb = 256;	/* max L1 file size in MB */
 char   *strata_retention_period = NULL;		/* retention window (NULL = disabled) */
+int		strata_image_creation_threshold = 3;	/* delta stack height; 0 = disabled */
+int		strata_image_check_distance_mb = 0;		/* 0 = auto: 2 x pool size */
+int		strata_image_preempt_l0 = 0;			/* 0 = auto: 3 x l0 trigger */
 
 /*
  * GUC check hook for strata.retention_period.
@@ -388,13 +391,14 @@ StrataLoadPersistedLayers(void)
 		if (de->d_name[0] == '.')
 			continue;
 
-		/* Remove orphaned compaction temp files from a prior crash */
-		if (strncmp(de->d_name, "compact_tmp_", 12) == 0)
+		/* Remove orphaned compaction/image temp files from a prior crash */
+		if (strncmp(de->d_name, "compact_tmp_", 12) == 0 ||
+			strncmp(de->d_name, "image_tmp_", 10) == 0)
 		{
 			char	tmp_path[MAXPGPATH];
 
 			snprintf(tmp_path, MAXPGPATH, "%s/%s", timeline_path, de->d_name);
-			elog(LOG, "strata: removing orphaned compaction temp file %s", de->d_name);
+			elog(LOG, "strata: removing orphaned temp layer file %s", de->d_name);
 			unlink(tmp_path);
 			continue;
 		}
@@ -414,11 +418,19 @@ StrataLoadPersistedLayers(void)
 		desc.timeline_id = RootStrataTimelineId;
 
 		/*
-		 * Classify L0 vs L1: full key range (StrataKeyMin..StrataKeyMax)
-		 * is L0 (flush output), narrow key range is L1 (compaction output).
+		 * Classify the layer kind.  Image layers materialize at a single
+		 * LSN (lsn_start == lsn_end); delta layers always span a non-empty
+		 * LSN range.  Among delta layers, full key range
+		 * (StrataKeyMin..StrataKeyMax) is L0 (flush output), narrow key
+		 * range is L1 (compaction output).
 		 */
-		desc.is_l1 = !(StrataKeyEq(&key_start, &StrataKeyMin) &&
-						StrataKeyEq(&key_end, &StrataKeyMax));
+		if (lsn_start == lsn_end)
+			desc.kind = STRATA_LAYER_IMAGE;
+		else if (StrataKeyEq(&key_start, &StrataKeyMin) &&
+				 StrataKeyEq(&key_end, &StrataKeyMax))
+			desc.kind = STRATA_LAYER_L0;
+		else
+			desc.kind = STRATA_LAYER_L1;
 
 		StrataStorageLayerPath(&StrataGlobal->storage,
 							   RootStrataTimelineId,
@@ -460,10 +472,11 @@ StrataLoadPersistedLayers(void)
 	closedir(dir);
 
 	if (loaded > 0)
-		elog(LOG, "strata: loaded %d persisted layer files (%d L0, %d L1), persisted_lsn = %X/%X",
+		elog(LOG, "strata: loaded %d persisted layer files (%d L0, %d L1, %d image), persisted_lsn = %X/%X",
 			 loaded,
 			 StrataGlobal->file_map.num_l0,
 			 StrataGlobal->file_map.num_l1,
+			 StrataGlobal->file_map.num_images,
 			 LSN_FORMAT_ARGS(StrataGlobal->persisted_lsn));
 }
 
@@ -510,9 +523,12 @@ StrataWriteLayerManifest(void)
 
 	map = &StrataGlobal->file_map;
 
-	fprintf(fp, "# pgStrata layer manifest v1\n");
+	fprintf(fp, "# pgStrata layer manifest v2\n");
 	fprintf(fp, "next_file_id %08X\n",
 			pg_atomic_read_u32(&StrataGlobal->next_layer_file_id));
+	if (!XLogRecPtrIsInvalid(StrataGlobal->last_image_check_lsn))
+		fprintf(fp, "image_check_lsn %X/%X\n",
+				LSN_FORMAT_ARGS(StrataGlobal->last_image_check_lsn));
 
 	/* Write L0 layers */
 	for (i = 0; i < map->num_l0; i++)
@@ -531,6 +547,15 @@ StrataWriteLayerManifest(void)
 
 		basename = (basename != NULL) ? basename + 1 : map->l1_layers[i].filepath;
 		fprintf(fp, "L1 %s\n", basename);
+	}
+
+	/* Write image layers */
+	for (i = 0; i < map->num_images; i++)
+	{
+		const char *basename = strrchr(map->image_layers[i].filepath, '/');
+
+		basename = (basename != NULL) ? basename + 1 : map->image_layers[i].filepath;
+		fprintf(fp, "IMG %s\n", basename);
 	}
 
 	if (fflush(fp) != 0 || fclose(fp) != 0)
@@ -599,6 +624,18 @@ StrataLoadLayerManifest(void)
 			}
 		}
 
+		/* Parse image_check_lsn header (manifest v2) */
+		{
+			uint32	hi, lo;
+
+			if (sscanf(line, "image_check_lsn %X/%X", &hi, &lo) == 2)
+			{
+				StrataGlobal->last_image_check_lsn =
+					((XLogRecPtr) hi << 32) | lo;
+				continue;
+			}
+		}
+
 		if (sscanf(line, "%3s %1023s", level, filename) != 2)
 			continue;
 
@@ -619,10 +656,12 @@ StrataLoadLayerManifest(void)
 		desc.lsn_end = lsn_end;
 		desc.timeline_id = RootStrataTimelineId;
 
-		if (strcmp(level, "L1") == 0)
-			desc.is_l1 = true;
+		if (strcmp(level, "IMG") == 0)
+			desc.kind = STRATA_LAYER_IMAGE;
+		else if (strcmp(level, "L1") == 0)
+			desc.kind = STRATA_LAYER_L1;
 		else
-			desc.is_l1 = false;
+			desc.kind = STRATA_LAYER_L0;
 
 		snprintf(desc.filepath, MAXPGPATH, "%s/%s", timeline_path, filename);
 
@@ -650,10 +689,11 @@ StrataLoadLayerManifest(void)
 	fclose(fp);
 
 	if (loaded > 0)
-		elog(LOG, "strata: loaded %d layers from manifest (%d L0, %d L1), persisted_lsn = %X/%X",
+		elog(LOG, "strata: loaded %d layers from manifest (%d L0, %d L1, %d image), persisted_lsn = %X/%X",
 			 loaded,
 			 StrataGlobal->file_map.num_l0,
 			 StrataGlobal->file_map.num_l1,
+			 StrataGlobal->file_map.num_images,
 			 LSN_FORMAT_ARGS(StrataGlobal->persisted_lsn));
 
 	return true;

@@ -256,7 +256,81 @@ RESET client_min_messages;
 RESET strata_verify_reads;
 
 -- ================================================================
+-- Test 18: image layers -- floored reconstruction is bit-identical
+-- ================================================================
+--
+-- Build a delta stack for one table, checksum a page reconstructed
+-- from the full chain, then generate image layers and reconstruct the
+-- same page again.  The image supplies the base (floor_lsn set) and
+-- the result must be bit-identical to the chain-only reconstruction.
+-- strata_image_creation_threshold = 1 in the module config makes the
+-- trigger fire on any delta stack.
+CREATE TABLE strata_img_test (id int PRIMARY KEY, val text)
+    WITH (autovacuum_enabled = off);
+INSERT INTO strata_img_test SELECT g, 'v0_' || g FROM generate_series(1, 200) g;
+UPDATE strata_img_test SET val = 'v1_' || id;
+SELECT strata_wal_catch_up();
+SELECT strata_manual_flush() >= 0 AS first_flush_ok;
+UPDATE strata_img_test SET val = 'v2_' || id;
+SELECT strata_wal_catch_up();
+SELECT strata_manual_flush() >= 0 AS second_flush_ok;
+
+-- Physical identifiers; reltablespace is 0 for the default tablespace,
+-- but layer keys carry the real tablespace OID from WAL block references.
+SELECT COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace) AS img_spc,
+       d.oid AS img_db,
+       c.relfilenode AS img_rel
+FROM pg_class c, pg_database d
+WHERE c.relname = 'strata_img_test'
+  AND d.datname = current_database() \gset
+
+-- Chain-only reconstruction of block 0 at the newest LSN (no images yet)
+SELECT valid AS pre_valid, (floor_lsn IS NULL) AS pre_chain_only
+FROM strata_page_checksum(:img_spc, :img_db, :img_rel, 0, 0,
+                          'FFFFFFFF/FFFFFFFF');
+SELECT checksum AS pre_checksum
+FROM strata_page_checksum(:img_spc, :img_db, :img_rel, 0, 0,
+                          'FFFFFFFF/FFFFFFFF') \gset
+
+-- Generate image layers at persisted_lsn
+SELECT strata_image_generate() > 0 AS images_created;
+SELECT strata_image_count() > 0 AS images_registered;
+
+-- Reconstruction now uses the image floor and must match bit-exactly
+SELECT valid AS post_valid,
+       checksum = :pre_checksum AS image_matches_chain,
+       (floor_lsn IS NOT NULL) AS image_floor_used
+FROM strata_page_checksum(:img_spc, :img_db, :img_rel, 0, 0,
+                          'FFFFFFFF/FFFFFFFF');
+
+-- ================================================================
+-- Test 19: images never affect reads below their LSN
+-- ================================================================
+--
+-- Checksum the page at a fixed LSN, then advance the table, flush,
+-- and generate a second round of images at a newer LSN.  Re-reading
+-- at the fixed LSN must return the same bytes, and any floor used
+-- must be at or below that LSN (the newer image is not eligible).
+SELECT strata_persisted_lsn() AS tt_lsn \gset
+
+SELECT checksum AS tt_pre_checksum
+FROM strata_page_checksum(:img_spc, :img_db, :img_rel, 0, 0,
+                          :'tt_lsn') \gset
+
+UPDATE strata_img_test SET val = 'v3_' || id;
+SELECT strata_wal_catch_up();
+SELECT strata_manual_flush() >= 0 AS third_flush_ok;
+SELECT strata_image_generate() >= 0 AS second_generation_ok;
+
+SELECT checksum = :tt_pre_checksum AS tt_result_stable,
+       (floor_lsn IS NULL OR floor_lsn <= :'tt_lsn'::pg_lsn)
+           AS newer_image_not_used
+FROM strata_page_checksum(:img_spc, :img_db, :img_rel, 0, 0,
+                          :'tt_lsn');
+
+-- ================================================================
 -- Cleanup
 -- ================================================================
 DROP TABLE strata_test CASCADE;
 DROP TABLE strata_fsm_test;
+DROP TABLE strata_img_test;

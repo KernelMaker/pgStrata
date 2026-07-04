@@ -21,19 +21,30 @@
 #include "storage/strata/strata_memtable.h"
 
 /*
- * Layer descriptor for on-disk layers.
+ * On-disk layer kinds.
  *
- * All on-disk layers are delta layers.  If image layers are needed in the
- * future, add an is_delta flag here plus stop-point semantics in search
- * and reconstruction (see git history for the removed image layer code).
+ * Delta layers hold WAL records and page images over an LSN range.
+ * Image layers hold one full page image per key at a single LSN
+ * (lsn_start == lsn_end == lsn_img); they floor reconstruction walks
+ * and are derived data, regenerable from delta layers at any time.
+ */
+typedef enum StrataLayerKind
+{
+	STRATA_LAYER_L0 = 0,		/* delta, flush output (full key range) */
+	STRATA_LAYER_L1,			/* delta, compaction output (narrow key range) */
+	STRATA_LAYER_IMAGE			/* page images at a single LSN */
+} StrataLayerKind;
+
+/*
+ * Layer descriptor for on-disk layers.
  */
 typedef struct StrataLayerDesc
 {
 	StrataKey		key_start;
 	StrataKey		key_end;
-	XLogRecPtr		lsn_start;		/* inclusive */
-	XLogRecPtr		lsn_end;		/* exclusive */
-	bool			is_l1;			/* false = L0 (flush output), true = L1 (compaction output) */
+	XLogRecPtr		lsn_start;		/* inclusive; == lsn_end for image layers */
+	XLogRecPtr		lsn_end;		/* exclusive for delta layers */
+	StrataLayerKind kind;
 	StrataTimelineId timeline_id;
 	uint64			file_size;
 	char			filepath[MAXPGPATH];
@@ -65,6 +76,7 @@ typedef struct StrataFileMapSearchResult
 /* Fixed-size limits for layer map arrays in shared memory */
 #define STRATA_MAX_L0_LAYERS		256		/* flush output (full key range) */
 #define STRATA_MAX_L1_LAYERS		2048	/* compaction output (narrow key range) */
+#define STRATA_MAX_IMAGE_LAYERS		1024	/* image generation output */
 #define STRATA_MAX_ONDISK_LAYERS	(STRATA_MAX_L0_LAYERS + STRATA_MAX_L1_LAYERS)
 #define STRATA_MAX_FROZEN_MEMTABLES	8
 
@@ -88,6 +100,10 @@ typedef struct StrataFileMap
 	/* L1: compaction output (narrow key range), sorted by key_start ascending */
 	StrataLayerDesc l1_layers[STRATA_MAX_L1_LAYERS];
 	int			num_l1;
+
+	/* Image layers, sorted by (key_start, lsn_start) ascending */
+	StrataLayerDesc image_layers[STRATA_MAX_IMAGE_LAYERS];
+	int			num_images;
 
 	/*
 	 * No concurrency lock here: the layer map is the authoritative state

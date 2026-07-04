@@ -21,6 +21,7 @@ OBJS = \
 	strata_flush.o \
 	strata_flush_worker.o \
 	strata_global.o \
+	strata_image.o \
 	strata_ingest_worker.o \
 	strata_memtable.o \
 	strata_key.o \
