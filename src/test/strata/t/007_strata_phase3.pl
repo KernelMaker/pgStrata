@@ -22,6 +22,7 @@ my $node = PostgreSQL::Test::Cluster->new('phase3');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 EOF
 $node->start;

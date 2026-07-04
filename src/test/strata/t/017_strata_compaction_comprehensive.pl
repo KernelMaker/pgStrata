@@ -134,6 +134,7 @@ my $node = PostgreSQL::Test::Cluster->new('compact_comprehensive');
 $node->init;
 $node->append_conf('postgresql.conf', qq{
 strata_enabled = on
+strata_verify_reads = error
 shared_preload_libraries = 'test_strata_smgr'
 strata_pool_size_mb = 64
 strata_num_pools = 4
@@ -651,6 +652,7 @@ my $auto_node = PostgreSQL::Test::Cluster->new('auto_compact');
 $auto_node->init;
 $auto_node->append_conf('postgresql.conf', qq{
 strata_enabled = on
+strata_verify_reads = error
 shared_preload_libraries = 'test_strata_smgr'
 strata_pool_size_mb = 1
 strata_num_pools = 8
@@ -878,6 +880,7 @@ my $crash_node = PostgreSQL::Test::Cluster->new('crash_compact');
 $crash_node->init;
 $crash_node->append_conf('postgresql.conf', qq{
 strata_enabled = on
+strata_verify_reads = error
 shared_preload_libraries = 'test_strata_smgr'
 strata_pool_size_mb = 64
 strata_num_pools = 4
@@ -974,6 +977,7 @@ my $split_node = PostgreSQL::Test::Cluster->new('split_test');
 $split_node->init;
 $split_node->append_conf('postgresql.conf', qq{
 strata_enabled = on
+strata_verify_reads = error
 shared_preload_libraries = 'test_strata_smgr'
 strata_pool_size_mb = 64
 strata_num_pools = 4

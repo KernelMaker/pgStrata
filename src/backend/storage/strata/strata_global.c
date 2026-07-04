@@ -26,7 +26,6 @@
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "utils/memutils.h"
-#include "storage/aio.h"
 #include "storage/strata/strata_global.h"
 #include "storage/strata/strata_relsize.h"
 #include "storage/strata/strata_tslsn.h"
@@ -108,27 +107,18 @@ StrataGlobalShmemInit(void)
 		return;
 
 	/*
-	 * [Zhao] TODO: strata reconstructs pages from versioned layers in
-	 * smgr_readv(), which runs synchronously in the calling backend.
+	 * [Zhao] TODO (DONE): strata reconstructs pages from versioned layers
+	 * in smgr_readv(), which runs synchronously in the calling backend.
 	 * PG18 async I/O workers (io_method=worker) dispatch reads via file
 	 * descriptors in separate processes, bypassing smgr_readv() entirely.
 	 * Strata has no real files to serve, so the workers fail with
 	 * "strata storage does not support raw file descriptor access".
-	 *
-	 * Long-term fix: implement an fd-based read path that materializes
-	 * reconstructed pages for the AIO subsystem, or integrate strata
-	 * reconstruction into the I/O worker callback chain.
+	 * FIXED: no io_method restriction anymore.  Normal-mode reads are
+	 * served by md.c (strata_startreadv delegates to mdstartreadv, and
+	 * strata_fd hands I/O workers the md file descriptor), so every
+	 * io_method works.  Only Time Travel reads reconstruct from layers,
+	 * and those bypass AIO entirely via smgr_force_sync_reads.
 	 */
-	if (io_method != IOMETHOD_SYNC)
-		ereport(FATAL,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("strata storage engine requires io_method = sync"),
-				 errdetail("Strata reconstructs pages from versioned layers "
-						   "synchronously in smgr_readv(). PG18 async I/O "
-						   "workers cannot use this path."),
-				 errhint("Add \"io_method = sync\" to postgresql.conf and "
-						 "restart. Async I/O support for strata is planned "
-						 "for a future release.")));
 
 	StrataGlobal = (StrataGlobalState *)
 		ShmemInitStruct("StrataGlobal",

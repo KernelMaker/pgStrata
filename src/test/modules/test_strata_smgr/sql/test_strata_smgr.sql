@@ -209,6 +209,53 @@ END AS poisoned_node_recovery_works;
 SELECT strata_ts_lsn_lookup_xid(now()) IS NOT NULL AS ts_lsn_blob_roundtrip;
 
 -- ================================================================
+-- Test 15: snapshot install preserves a concurrent reader's refcount
+-- ================================================================
+--
+-- StrataAcquireSnapshot increments a slot's refcount optimistically
+-- and undoes the increment if current_snapshot_idx changed under it.
+-- The install path must never reset a slot's refcount: a reader's
+-- increment can land between slot selection and publication, and
+-- erasing it makes the reader's paired decrement underflow the
+-- counter, permanently wedging the slot.
+--
+-- Uses a debug inject flag; CASE-guarded for non-assert builds.
+SELECT CASE
+    WHEN current_setting('debug_assertions')::boolean
+    THEN strata_snapshot_stale_reader_test()
+    ELSE true
+END AS snapshot_reader_refcount_preserved;
+
+-- ================================================================
+-- Test 16: read verification round-trip on a live heap page
+-- ================================================================
+--
+-- After ingest catch-up, block 0 of a freshly written table must be
+-- reproducible from layers at its own pd_lsn, matching the buffer
+-- contents modulo hint bits.
+SELECT strata_wal_catch_up();
+SELECT strata_verify_read_page('strata_fsm_test'::regclass::oid, 0, false)
+    AS verify_clean_page;
+
+-- ================================================================
+-- Test 17: read verification detects a corrupted reconstruction
+-- ================================================================
+--
+-- Flip one byte of the reconstructed page before the comparison; the
+-- comparator must report a mismatch (returns false).  The WARNING text
+-- contains an LSN, so suppress it for output stability.  Assert builds
+-- only; CASE-guarded like the other inject tests.
+SET strata_verify_reads = 'warn';
+SET client_min_messages = 'error';
+SELECT CASE
+    WHEN current_setting('debug_assertions')::boolean
+    THEN NOT strata_verify_read_page('strata_fsm_test'::regclass::oid, 0, true)
+    ELSE true
+END AS verify_detects_corruption;
+RESET client_min_messages;
+RESET strata_verify_reads;
+
+-- ================================================================
 -- Cleanup
 -- ================================================================
 DROP TABLE strata_test CASCADE;

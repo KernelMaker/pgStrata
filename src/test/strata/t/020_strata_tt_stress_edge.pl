@@ -15,6 +15,7 @@ my $node = PostgreSQL::Test::Cluster->new('tt_stress');
 $node->init;
 $node->append_conf('postgresql.conf', qq{
 strata_enabled = on
+strata_verify_reads = error
 shared_preload_libraries = 'test_strata_smgr'
 strata_pool_size_mb = 2
 strata_num_pools = 8

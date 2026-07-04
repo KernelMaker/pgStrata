@@ -15,6 +15,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use StrataTest qw(start_after_crash);
 
 # Helpers (reused from test 003)
 
@@ -83,6 +84,7 @@ my $node = PostgreSQL::Test::Cluster->new('redocov');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 strata_pool_size_mb = 64
 full_page_writes = on
@@ -368,7 +370,7 @@ my $pre_crash = $node->safe_psql('postgres', 'SELECT count(*) FROM t_crash_redo'
 is($pre_crash, '350', 'Phase 14: 350 rows before crash');
 
 $node->kill9;
-$node->start;
+start_after_crash($node);
 $node->safe_psql('postgres', 'CREATE EXTENSION IF NOT EXISTS test_strata_smgr');
 
 my $result = $node->safe_psql('postgres', 'SELECT count(*) FROM t_crash_redo');

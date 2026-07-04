@@ -88,6 +88,7 @@
 #include "storage/procnumber.h"
 #include "storage/standby.h"
 #include "storage/strata/strata_global.h"
+#include "storage/strata/strata_verify.h"
 #include "storage/strata/strata_timetravel.h"
 
 /* GUC check hook — defined in strata_global.c */
@@ -126,6 +127,13 @@ extern bool strata_retention_period_check(char **newval, void **extra, GucSource
 static const struct config_enum_entry bytea_output_options[] = {
 	{"escape", BYTEA_OUTPUT_ESCAPE, false},
 	{"hex", BYTEA_OUTPUT_HEX, false},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry strata_verify_reads_options[] = {
+	{"off", STRATA_VERIFY_OFF, false},
+	{"warn", STRATA_VERIFY_WARN, false},
+	{"error", STRATA_VERIFY_ERROR, false},
 	{NULL, 0, false}
 };
 
@@ -4066,6 +4074,17 @@ struct config_real ConfigureNamesReal[] =
 	},
 
 	{
+		{"strata_verify_sample", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Fraction of eligible page reads verified against strata reconstruction."),
+			gettext_noop("Only effective when strata_verify_reads is not off."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_verify_sample,
+		1.0, 0.0, 1.0,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"recursive_worktable_factor", PGC_USERSET, QUERY_TUNING_OTHER,
 			gettext_noop("Sets the planner's estimate of the average size "
 						 "of a recursive query's working table."),
@@ -5442,6 +5461,19 @@ struct config_enum ConfigureNamesEnum[] =
 		},
 		&debug_parallel_query,
 		DEBUG_PARALLEL_OFF, debug_parallel_query_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_verify_reads", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Cross-checks pages read from disk against strata layer reconstruction."),
+			gettext_noop("Each verified page is rebuilt from strata layers at its own LSN and "
+						 "compared with the copy just read, ignoring fields that are legitimately "
+						 "modified without WAL. A mismatch indicates a strata redo or ingest defect."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&strata_verify_reads,
+		STRATA_VERIFY_OFF, strata_verify_reads_options,
 		NULL, NULL, NULL
 	},
 

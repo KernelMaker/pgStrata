@@ -36,6 +36,7 @@ OBJS = \
 	strata_snapshot.o \
 	strata_timetravel.o \
 	strata_tslsn.o \
+	strata_verify.o \
 	strata_walingest.o \
 	strata_walingest_common.o
 

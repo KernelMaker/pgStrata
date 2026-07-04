@@ -274,3 +274,19 @@ CREATE FUNCTION strata_ts_lsn_lookup_xid(target timestamptz)
 CREATE FUNCTION strata_memtable_poison_test()
 	RETURNS boolean STRICT
 	AS 'MODULE_PATHNAME', 'test_strata_memtable_poison_test' LANGUAGE C;
+
+-- Verify that a reader's optimistic snapshot refcount increment is
+-- preserved across a concurrent snapshot install on the same slot
+-- (assert builds only; uses the debug inject flag).
+CREATE FUNCTION strata_snapshot_stale_reader_test()
+	RETURNS boolean STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_snapshot_stale_reader' LANGUAGE C;
+
+-- Run read verification on one page of a relation's main fork: the
+-- page is rebuilt from strata layers at its own pd_lsn and compared
+-- with the buffer contents, masking non-WAL-reproducible fields.
+-- With inject=true (assert builds), the reconstructed page is
+-- deliberately corrupted so the mismatch path must fire.
+CREATE FUNCTION strata_verify_read_page(relid oid, blkno int, inject boolean)
+	RETURNS boolean STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_verify_read_page' LANGUAGE C;

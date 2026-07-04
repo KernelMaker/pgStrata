@@ -199,6 +199,11 @@ strata_create(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 /* ----------------------------------------------------------------
  *	strata_exists -- Does the relation fork exist?
  *
+ *	Normal mode: md.c is authoritative for current state.
+ *	Time Travel: search layers for the relsize key at the target
+ *	LSN; a relation dropped after that LSN exists in layers but
+ *	not in md.c, so md must not be consulted.
+ *
  *	[Zhao] TODO (DONE): Inconsistent fallback: strata_nblocks does
  *	cache → layer search → 0, but strata_exists does cache → md.c,
  *	skipping layers entirely.  Harmless now (md.c always has the
@@ -208,6 +213,9 @@ strata_create(SMgrRelation reln, ForkNumber forknum, bool isRedo)
  *	strata_nblocks step 2.
  *	FIXED: Added layer search (step 2) matching strata_nblocks
  *	pattern.  Time Travel mode skips md.c fallback.
+ *	Updated again with md-first routing: normal mode now asks md.c
+ *	directly (the shmem cache and layer keys lag async ingest and
+ *	are only correct for the Time Travel path).
  * ----------------------------------------------------------------
  */
 bool
@@ -215,17 +223,10 @@ strata_exists(SMgrRelation reln, ForkNumber forknum)
 {
 	RelFileLocator	rlocator = reln->smgr_rlocator.locator;
 
-	/*
-	 * 1. Check shmem cache first.
-	 * Skip in Time Travel mode: the cache reflects current state, not
-	 * the historical state at the target LSN.
-	 */
-	if (!StrataTimeTravelActive() &&
-		StrataRelSizeCacheExists(rlocator.spcOid, rlocator.dbOid,
-								  rlocator.relNumber, forknum))
-		return true;
+	if (!StrataTimeTravelActive())
+		return mdexists(reln, forknum);
 
-	/* 2. Cache miss (or TT mode): search layers for relsize key */
+	/* Time Travel: search layers for the relsize key at the target LSN */
 	if (StrataGetOpenLayer() != NULL && StrataWorkBufs != NULL)
 	{
 		StrataKey			key;
@@ -246,35 +247,21 @@ strata_exists(SMgrRelation reln, ForkNumber forknum)
 		if (StrataReconstructPage(&key, lsn,
 								   StrataWorkBufs->reconstruct_page,
 								   StrataRedoApply, &ctx))
-		{
-			BlockNumber nblocks = StrataDecodeNblocks(StrataWorkBufs->reconstruct_page);
-
-			/* Don't pollute cache with historical values in TT mode */
-			if (nblocks > 0 && !StrataTimeTravelActive())
-			{
-				StrataRelSizeCacheSet(rlocator.spcOid, rlocator.dbOid,
-									  rlocator.relNumber, forknum, nblocks);
-			}
 			return true;	/* fork exists (even if nblocks==0) */
-		}
+
+		if (StrataReconstructRedoFailed)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("strata: cannot reconstruct relsize for %u/%u/%u fork %d",
+							rlocator.spcOid, rlocator.dbOid,
+							rlocator.relNumber, forknum),
+					 errdetail("Page reconstruction failed because the WAL resource manager "
+							   "for this page is not yet supported by the strata redo engine. "
+							   "See preceding WARNING for details."),
+					 errhint("This will be supported in a future release.")));
 	}
 
-	/* 3. Not in cache or layers */
-	if (StrataTimeTravelActive())
-		return false;		/* Time Travel: don't fall back to md.c */
-
-	if (StrataReconstructRedoFailed)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("strata: cannot reconstruct relsize for %u/%u/%u fork %d",
-						rlocator.spcOid, rlocator.dbOid,
-						rlocator.relNumber, forknum),
-				 errdetail("Page reconstruction failed because the WAL resource manager "
-						   "for this page is not yet supported by the strata redo engine. "
-						   "See preceding WARNING for details."),
-				 errhint("This will be supported in a future release.")));
-
-	return mdexists(reln, forknum);
+	return false;			/* not in layers at the target LSN */
 }
 
 
@@ -365,31 +352,44 @@ strata_prefetch(SMgrRelation reln, ForkNumber forknum,
 /* ----------------------------------------------------------------
  *	strata_maxcombine -- Max blocks combinable in one I/O
  *
- *	Return 1: strata handles blocks individually through the
- *	layer stack.
+ *	Normal mode: reads are served by md.c, so delegate and keep
+ *	read combining fully effective.  Time Travel: return 1, since
+ *	each block is reconstructed individually through the layer
+ *	stack.
  * ----------------------------------------------------------------
  */
 uint32
 strata_maxcombine(SMgrRelation reln, ForkNumber forknum,
 				  BlockNumber blocknum)
 {
-	return 1;
+	if (StrataTimeTravelActive())
+		return 1;
+
+	return mdmaxcombine(reln, forknum, blocknum);
 }
 
 
 /* ----------------------------------------------------------------
- *	strata_readv -- Read blocks from the layer stack
+ *	strata_readv -- Read blocks
  *
- *	For each requested block, try full reconstruction from strata
- *	layers (in-memory + on-disk) using the WAL redo engine.
- *	Falls back to mdreadv() only for bootstrap data not in layers.
+ *	Normal mode: serve from md.c, which holds the authoritative
+ *	current copy of every page; layers are the history engine.
+ *	(Buffered reads normally arrive via strata_startreadv/AIO, but
+ *	any direct smgrreadv caller gets the same md data here.)
+ *
+ *	Time Travel: reconstruct each block at the target LSN from
+ *	strata layers (in-memory + on-disk) using the WAL redo engine.
+ *	No md.c fallback: md only has the current state, so a page that
+ *	cannot be reconstructed is an error, never a silent fallback.
  *
  *	[Zhao] TODO (DONE): md.c fallback should be eliminated once all
  *	bootstrap data is seeded into layers (initdb hook or full
  *	relation page seeding).  Phase 4 Time Travel can't fall back
  *	to md.c (which only has the current state).
  *	FIXED: Time Travel mode errors instead of md.c fallback.
- *	Normal mode keeps md.c fallback for bootstrap data.
+ *	Normal mode is served by md.c outright; reconstruction
+ *	correctness is checked explicitly by read verification instead
+ *	of implicitly by serving reconstructed pages.
  * ----------------------------------------------------------------
  */
 void
@@ -401,16 +401,17 @@ strata_readv(SMgrRelation reln, ForkNumber forknum,
 	XLogRecPtr			lsn;
 	BlockNumber			i;
 
-	/* If strata not active, go straight to md.c */
-	if (StrataGetOpenLayer() == NULL)
+	if (!StrataTimeTravelActive())
 	{
-		if (StrataTimeTravelActive())
-			ereport(ERROR,
-					(errcode(ERRCODE_INTERNAL_ERROR),
-					 errmsg("strata: Time Travel read but strata layer not active")));
 		mdreadv(reln, forknum, blocknum, buffers, nblocks);
 		return;
 	}
+
+	/* Time Travel: all reads come from layer reconstruction */
+	if (StrataGetOpenLayer() == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("strata: Time Travel read but strata layer not active")));
 
 	lsn = strata_get_request_lsn();
 
@@ -449,23 +450,11 @@ strata_readv(SMgrRelation reln, ForkNumber forknum,
 			continue;
 		}
 
-		/* Not in layers */
-		if (StrataTimeTravelActive())
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("strata: time travel cannot read page %u/%u/%u fork %d blk %u at historical LSN %X/%X",
-							rlocator.spcOid, rlocator.dbOid,
-							rlocator.relNumber, forknum,
-							blocknum + i,
-							LSN_FORMAT_ARGS(lsn)),
-					 errdetail("Page reconstruction failed because the WAL resource manager "
-							   "for this page is not yet supported by the strata redo engine."),
-					 errhint("This will be supported in a future release.")));
-
 		/*
-		 * Redo failure: the page exists in layers but reconstruction
-		 * failed.  ERROR instead of silently serving stale md.c data,
-		 * which would mask redo bugs.
+		 * Reconstruction failed.  Distinguish "no data for this key at
+		 * the target LSN" from "data exists but redo failed"; both are
+		 * errors -- md.c only has current state and must never serve a
+		 * historical read.
 		 */
 		if (StrataReconstructRedoFailed)
 			ereport(ERROR,
@@ -480,12 +469,14 @@ strata_readv(SMgrRelation reln, ForkNumber forknum,
 							   "See preceding WARNING for details."),
 					 errhint("This will be supported in a future release.")));
 
-		/* Normal mode: fall back to md.c (bootstrap data not in layers) */
-		{
-			void   *single_buf = buffers[i];
-
-			mdreadv(reln, forknum, blocknum + i, &single_buf, 1);
-		}
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("strata: time travel cannot read page %u/%u/%u fork %d blk %u at historical LSN %X/%X",
+						rlocator.spcOid, rlocator.dbOid,
+						rlocator.relNumber, forknum,
+						blocknum + i,
+						LSN_FORMAT_ARGS(lsn)),
+				 errdetail("The page has no data in strata layers at the target LSN.")));
 	}
 }
 
@@ -589,40 +580,21 @@ strata_nblocks(SMgrRelation reln, ForkNumber forknum)
 	BlockNumber		result;
 
 	/*
-	 * Ensure md.c segment files are open for this fork.
+	 * Normal mode: md.c is authoritative for current relation sizes.
+	 * The shmem relsize cache and the layer relsize keys are maintained
+	 * for Time Travel; they are fed by async WAL ingest and can lag the
+	 * relation's true size, so they must not answer current-state
+	 * queries.
 	 *
-	 * mdnblocks() opens segments via _mdfd_getseg() as a side effect.
-	 * We need this because mdtruncate() iterates md_num_open_segs to
-	 * find segment files to truncate.  With strata as the smgr, buffer
-	 * reads may go through strata_readv or the buffer cache, never
-	 * touching md.c, so segments might never be opened otherwise.
-	 *
-	 * We do this here (outside any critical section) rather than in
-	 * strata_truncate, because strata_truncate is called from
-	 * RelationTruncate inside a critical section where palloc is
-	 * forbidden.  strata_nblocks is always called before truncation
-	 * (PG checks relation size to determine what to truncate), so
-	 * segments will be open by the time mdtruncate needs them.
-	 *
-	 * Skip in Time Travel mode: the file may have been deleted after
-	 * the target LSN (e.g., DROP TABLE).  All reads come from layers.
+	 * mdnblocks() also opens segment files via _mdfd_getseg() as a side
+	 * effect, which mdtruncate() later relies on: strata_truncate runs
+	 * inside a critical section (no palloc) and PG always calls
+	 * smgrnblocks before truncating, so segments are open by then.
 	 */
-	if (!StrataTimeTravelActive() && reln->md_num_open_segs[forknum] == 0)
-		mdnblocks(reln, forknum);
+	if (!StrataTimeTravelActive())
+		return mdnblocks(reln, forknum);
 
-	/*
-	 * 1. Check shmem relsize cache (always current).
-	 * Skip in Time Travel mode: the cache reflects current state,
-	 * not the historical state at the target LSN.
-	 */
-	if (!StrataTimeTravelActive() &&
-		StrataRelSizeCacheGet(rlocator.spcOid, rlocator.dbOid,
-							   rlocator.relNumber, forknum, &result))
-	{
-		return result;
-	}
-
-	/* 2. Cache miss (or TT mode): search layers for size key */
+	/* Time Travel: search layers for the size key at the target LSN */
 	if (StrataGetOpenLayer() != NULL && StrataWorkBufs != NULL)
 	{
 		StrataKey		key;
@@ -645,28 +617,11 @@ strata_nblocks(SMgrRelation reln, ForkNumber forknum)
 								   StrataRedoApply, &ctx))
 		{
 			result = StrataDecodeNblocks(StrataWorkBufs->reconstruct_page);
-			/* Don't pollute cache with historical values in TT mode */
-			if (!StrataTimeTravelActive())
-				StrataRelSizeCacheSet(rlocator.spcOid, rlocator.dbOid,
-									  rlocator.relNumber, forknum, result);
 			return result;
 		}
 	}
 
-	/*
-	 * 3. Not in cache or layers.
-	 *
-	 * For user relations this means the fork has not been created via WAL
-	 * yet (FSM/VM forks created outside WAL, or the SMGR_CREATE hasn't
-	 * been ingested yet).  Return 0; the fork doesn't exist.
-	 *
-	 * Pre-strata bootstrap relations (system catalogs created during
-	 * initdb before strata existed) should not reach here: the
-	 * DBASE_CREATE_FILE_COPY handler copies all fork relsize entries
-	 * from template1.  If they do (e.g. GLOBAL tablespace forks not
-	 * yet seen in WAL), 0 is also the correct answer; the fork will
-	 * be populated once its first WAL record is ingested.
-	 */
+	/* Not in layers at the target LSN */
 	if (StrataReconstructRedoFailed)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -678,29 +633,26 @@ strata_nblocks(SMgrRelation reln, ForkNumber forknum)
 						   "See preceding WARNING for details."),
 				 errhint("This will be supported in a future release.")));
 
-	if (StrataTimeTravelActive())
-	{
-		if (forknum == MAIN_FORKNUM)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("strata: relsize key %u/%u/%u fork %d not found in layers at LSN %X/%X",
-							rlocator.spcOid, rlocator.dbOid,
-							rlocator.relNumber, forknum,
-							LSN_FORMAT_ARGS(strata_get_request_lsn()))));
-		else
-			/*
-			 * [Zhao] TODO: FSM/VM/INIT forks are created lazily by VACUUM,
-			 * so their relsize keys may legitimately not exist at a
-			 * historical LSN.  This WARNING is noisy during
-			 * pg_database_size() scans.  Consider demoting to DEBUG1 or
-			 * suppressing for non-MAIN forks once we confirm all MAIN fork
-			 * relsize keys are reliably seeded.
-			 */
-			elog(WARNING, "strata: relsize key %u/%u/%u fork %d not found in layers at LSN %X/%X, returning 0",
-				 rlocator.spcOid, rlocator.dbOid,
-				 rlocator.relNumber, forknum,
-				 LSN_FORMAT_ARGS(strata_get_request_lsn()));
-	}
+	if (forknum == MAIN_FORKNUM)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("strata: relsize key %u/%u/%u fork %d not found in layers at LSN %X/%X",
+						rlocator.spcOid, rlocator.dbOid,
+						rlocator.relNumber, forknum,
+						LSN_FORMAT_ARGS(strata_get_request_lsn()))));
+
+	/*
+	 * [Zhao] TODO: FSM/VM/INIT forks are created lazily by VACUUM,
+	 * so their relsize keys may legitimately not exist at a
+	 * historical LSN.  This WARNING is noisy during
+	 * pg_database_size() scans.  Consider demoting to DEBUG1 or
+	 * suppressing for non-MAIN forks once we confirm all MAIN fork
+	 * relsize keys are reliably seeded.
+	 */
+	elog(WARNING, "strata: relsize key %u/%u/%u fork %d not found in layers at LSN %X/%X, returning 0",
+		 rlocator.spcOid, rlocator.dbOid,
+		 rlocator.relNumber, forknum,
+		 LSN_FORMAT_ARGS(strata_get_request_lsn()));
 
 	return 0;
 }
@@ -766,21 +718,28 @@ strata_registersync(SMgrRelation reln, ForkNumber forknum)
 /* ----------------------------------------------------------------
  *	strata_fd -- Return a raw file descriptor
  *
- *	Not supported.  Strata does not expose raw file descriptors;
- *	all reads go through the layer stack.
+ *	Normal mode: delegate to md.c.  This is what AIO worker
+ *	processes use to reopen the relation before executing a staged
+ *	read (smgr_aio_reopen), so it must work for every io_method.
+ *
+ *	Time Travel: not supported.  TT reads are multi-step layer
+ *	reconstructions and bypass AIO entirely via
+ *	smgr_force_sync_reads, so no TT read should ever need an fd.
  * ----------------------------------------------------------------
  */
 int
 strata_fd(SMgrRelation reln, ForkNumber forknum,
 		  BlockNumber blocknum, uint32 *off)
 {
+	if (!StrataTimeTravelActive())
+		return mdfd(reln, forknum, blocknum, off);
+
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("strata storage does not support raw file descriptor access"),
-			 errdetail("Page reads are served from versioned layers via "
+			 errmsg("strata storage does not support raw file descriptor access in Time Travel mode"),
+			 errdetail("Time Travel reads are served from versioned layers via "
 					   "synchronous reconstruction, not via direct file I/O."),
-			 errhint("If this error occurs during Time Travel reads, verify "
-					 "that the session has smgr_force_sync_reads enabled "
+			 errhint("Verify that the session has smgr_force_sync_reads enabled "
 					 "(set automatically by strata.travel_time).")));
 	return -1;					/* keep compiler quiet */
 }

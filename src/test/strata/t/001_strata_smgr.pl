@@ -10,6 +10,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use StrataTest qw(start_after_crash);
 
 # Test 1: Boot with strata_enabled = on
 
@@ -17,6 +18,7 @@ my $node = PostgreSQL::Test::Cluster->new('strata');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 EOF
 $node->start;
@@ -177,7 +179,7 @@ my $pre_crash = $node->safe_psql('postgres',
 	"SELECT id, name FROM t1 ORDER BY id");
 
 $node->kill9;
-$node->start;
+start_after_crash($node);
 
 my $post_crash = $node->safe_psql('postgres',
 	"SELECT id, name FROM t1 ORDER BY id");
@@ -506,7 +508,7 @@ UPDATE chain_test SET val = 99;
 CHECKPOINT;
 SQL
 $node->kill9;
-$node->start;
+start_after_crash($node);
 
 $result = $node->safe_psql('postgres', 'SELECT val FROM chain_test WHERE id = 1');
 is($result, '99', 'long chain: data survives crash recovery after 30+ modifications');

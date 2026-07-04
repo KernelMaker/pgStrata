@@ -26,6 +26,21 @@
 #include "storage/strata/strata_global.h"
 #include "storage/strata/strata_snapshot.h"
 
+#ifdef USE_ASSERT_CHECKING
+/*
+ * Debug flag: when true, the next StrataSnapshotInstall simulates a
+ * concurrent reader's optimistic refcount increment on the slot it is
+ * about to publish, at the point between slot selection and publication.
+ * This is the window in which a reader that read a stale
+ * current_snapshot_idx can touch the slot's refcount; the increment is
+ * always paired with a decrement by that reader (either it keeps the
+ * reference or undoes it after the re-check).  The inject clears the
+ * flag so it fires exactly once.  Per-process BSS flag, same scoping
+ * rules as strata_debug_fail_version_alloc.
+ */
+bool		strata_debug_snapshot_stale_reader = false;
+#endif
+
 /*
  * StrataAcquireSnapshot
  *		Lock-free acquisition of the current Snapshot.
@@ -235,7 +250,25 @@ StrataSnapshotInstall(void)
 	version = StrataGlobal->next_snapshot_version++;
 	new_snap->version_number = version;
 	strata_copy_snapshot(new_snap);
-	pg_atomic_write_u32(&new_snap->refcount, 0);
+
+#ifdef USE_ASSERT_CHECKING
+	if (strata_debug_snapshot_stale_reader)
+	{
+		pg_atomic_fetch_add_u32(&new_snap->refcount, 1);
+		strata_debug_snapshot_stale_reader = false;
+	}
+#endif
+
+	/*
+	 * Do NOT reset the slot's refcount here.  strata_alloc_snapshot_slot
+	 * already required refcount == 0 at selection time, and a reader that
+	 * read a stale current_snapshot_idx may increment this slot's refcount
+	 * at any moment between selection and publication.  Such a reader
+	 * always pairs its increment with exactly one decrement (it either
+	 * keeps the reference after its re-check, or undoes it); overwriting
+	 * the count in between would erase the increment and let the paired
+	 * decrement underflow the counter, permanently wedging the slot.
+	 */
 
 	/* Publish: memory barrier ensures snapshot is visible before index */
 	pg_write_barrier();

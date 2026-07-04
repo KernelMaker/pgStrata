@@ -47,9 +47,12 @@
 #include "utils/lsyscache.h"
 #include "utils/relmapper.h"
 #include "port/pg_bswap.h"
+#include "access/relation.h"
+#include "storage/bufmgr.h"
 #include "storage/strata/strata_meta_ingest.h"
 #include "storage/strata/strata_timetravel.h"
 #include "storage/strata/strata_compact.h"
+#include "storage/strata/strata_verify.h"
 
 PG_MODULE_MAGIC;
 
@@ -2503,4 +2506,121 @@ test_strata_memtable_poison_test(PG_FUNCTION_ARGS)
 
 	PG_RETURN_BOOL(true);
 }
+
+/*
+ * strata_snapshot_stale_reader_test() -- verify that a reader's optimistic
+ * refcount increment survives a concurrent snapshot install on the same slot.
+ *
+ * StrataAcquireSnapshot uses an optimistic protocol: increment the slot's
+ * refcount, re-check current_snapshot_idx, and undo the increment on a
+ * mismatch.  Any such increment is eventually paired with exactly one
+ * decrement, so the refcount must be preserved verbatim by the installer:
+ * if the install path ever resets it, the paired decrement underflows the
+ * counter to UINT32_MAX and the slot can never be reused or drained.
+ *
+ * The debug inject performs the reader's increment inside
+ * StrataSnapshotInstall, between slot selection and publication -- the
+ * only window in which a stale reader can race with slot reuse.  The test
+ * then performs the reader's paired decrement and checks that the
+ * refcount is back to zero.
+ */
+extern bool strata_debug_snapshot_stale_reader;
+
+PG_FUNCTION_INFO_V1(test_strata_snapshot_stale_reader);
+
+Datum
+test_strata_snapshot_stale_reader(PG_FUNCTION_ARGS)
+{
+	uint32		idx;
+	uint32		count;
+	uint64		version;
+	StrataSnapshot *snap;
+
+	if (StrataGlobal == NULL)
+		ereport(ERROR, (errmsg("strata: shared state not initialized")));
+
+	strata_debug_snapshot_stale_reader = true;
+
+	LWLockAcquire(&StrataGlobal->global_lock, LW_EXCLUSIVE);
+	version = StrataSnapshotInstall();
+	LWLockRelease(&StrataGlobal->global_lock);
+
+	if (version == 0)
+	{
+		strata_debug_snapshot_stale_reader = false;
+		ereport(ERROR, (errmsg("stale reader test: snapshot install failed")));
+	}
+
+	/* The reader's paired decrement (re-check mismatch -> undo). */
+	idx = pg_atomic_read_u32(&StrataGlobal->current_snapshot_idx);
+	snap = &StrataGlobal->snapshot_slots[idx];
+	pg_atomic_fetch_sub_u32(&snap->refcount, 1);
+
+	count = pg_atomic_read_u32(&snap->refcount);
+
+	if (count != 0)
+	{
+		/* Underflowed: repair the slot so later tests are not affected. */
+		pg_atomic_write_u32(&snap->refcount, 0);
+		PG_RETURN_BOOL(false);
+	}
+
+	PG_RETURN_BOOL(true);
+}
 #endif
+
+#ifdef USE_ASSERT_CHECKING
+extern bool strata_debug_verify_corrupt;
+#endif
+
+/*
+ * strata_verify_read_page(relid, blkno, inject) -- run read verification
+ * on one page of a relation's main fork.
+ *
+ * Reads the page through the buffer manager, copies it out under a
+ * share lock, and hands the copy to StrataVerifyPage: the page is
+ * rebuilt from strata layers at its own pd_lsn and compared with the
+ * copy, masking non-WAL-reproducible fields.
+ *
+ * With inject=true (assert builds), one byte of the reconstructed page
+ * is flipped before the comparison, so the mismatch path must fire and
+ * the function must return false.
+ */
+PG_FUNCTION_INFO_V1(test_strata_verify_read_page);
+
+Datum
+test_strata_verify_read_page(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	uint32		blkno = PG_GETARG_UINT32(1);
+	bool		inject = PG_GETARG_BOOL(2);
+	Relation	rel;
+	Buffer		buf;
+	bool		result;
+	char	   *page_copy = palloc(BLCKSZ);
+
+	rel = relation_open(relid, AccessShareLock);
+	buf = ReadBuffer(rel, (BlockNumber) blkno);
+
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	memcpy(page_copy, BufferGetPage(buf), BLCKSZ);
+	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+	ReleaseBuffer(buf);
+
+#ifdef USE_ASSERT_CHECKING
+	if (inject)
+		strata_debug_verify_corrupt = true;
+#endif
+
+	result = StrataVerifyPage(rel->rd_locator, MAIN_FORKNUM,
+							  (BlockNumber) blkno, page_copy);
+
+#ifdef USE_ASSERT_CHECKING
+	strata_debug_verify_corrupt = false;
+#endif
+
+	relation_close(rel, AccessShareLock);
+	pfree(page_copy);
+
+	PG_RETURN_BOOL(result);
+}

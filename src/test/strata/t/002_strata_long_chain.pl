@@ -20,6 +20,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use StrataTest qw(start_after_crash);
 
 # Setup: small pool to trigger natural flushes
 
@@ -27,6 +28,7 @@ my $node = PostgreSQL::Test::Cluster->new('longchain');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 strata_pool_size_mb = 1
 strata_l0_compaction_trigger = 0
@@ -179,7 +181,7 @@ CHECKPOINT;
 SQL
 
 $node->kill9;
-$node->start;
+start_after_crash($node);
 
 $result = $node->safe_psql('postgres',
 	'SELECT val FROM long_chain WHERE id = 1');

@@ -15,6 +15,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use StrataTest qw(start_after_crash);
 
 # Setup
 
@@ -22,6 +23,7 @@ my $node = PostgreSQL::Test::Cluster->new('crashnochk');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 checkpoint_timeout = 30min
 EOF
@@ -107,7 +109,7 @@ $node->kill9;
 
 # Phase 4: Restart and verify recovery
 
-$node->start;
+start_after_crash($node);
 
 $node->safe_psql('postgres',
 	'CREATE EXTENSION IF NOT EXISTS test_strata_smgr');
@@ -177,7 +179,7 @@ my $pre_crash2_count = $node->safe_psql('postgres',
 	'SELECT count(*) FROM crash_test');
 
 $node->kill9;
-$node->start;
+start_after_crash($node);
 
 $result = $node->safe_psql('postgres', 'SELECT count(*) FROM crash_test');
 is($result, $pre_crash2_count,

@@ -103,10 +103,34 @@ collect_from_inmem_all(StrataReconstructState *state,
 	StrataLsnEntry *versions;
 	int				nversions;
 	int				i;
+	bool			locked = false;
+
+	/*
+	 * Hold the layer lock across the rbtree search AND the iteration of
+	 * the returned versions array: a concurrent StrataMemTablePut may
+	 * rotate rbtree nodes and swap node->versions to a new allocation
+	 * when the array grows, so the pointer is only stable under the lock.
+	 * The blob bytes themselves are append-only and never move, but each
+	 * entry's (lsn, index_entry) must be read from a stable array.
+	 *
+	 * Some ingest-side callers reconstruct while already holding this
+	 * lock in exclusive mode; taking it again would self-deadlock, so
+	 * acquire only when not already held.  File mode is single-process
+	 * (standalone tests) and needs no locking.
+	 */
+	if (layer->shmem_mode && !LWLockHeldByMe(&layer->lock))
+	{
+		LWLockAcquire(&layer->lock, LW_SHARED);
+		locked = true;
+	}
 
 	nversions = StrataMemTableCollect(layer, key, lsn, &versions);
 	if (nversions == 0)
+	{
+		if (locked)
+			LWLockRelease(&layer->lock);
 		return;
+	}
 
 	/* Process from newest to oldest */
 	for (i = nversions - 1; i >= 0 && !state->complete; i--)
@@ -138,6 +162,9 @@ collect_from_inmem_all(StrataReconstructState *state,
 								   will_init, is_image);
 		}
 	}
+
+	if (locked)
+		LWLockRelease(&layer->lock);
 }
 
 /*

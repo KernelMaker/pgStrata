@@ -62,6 +62,7 @@
 #include "storage/smgr.h"
 #include "storage/standby.h"
 #include "storage/strata/strata_timetravel.h"
+#include "storage/strata/strata_verify.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
 #include "utils/rel.h"
@@ -1749,6 +1750,14 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 	}
 
 	CheckReadBuffersOperation(operation, true);
+
+	/*
+	 * Strata read verification: cross-check the pages just read against
+	 * layer reconstruction.  All buffers of the operation are valid and
+	 * pinned at this point, for every io_method.
+	 */
+	if (strata_verify_reads != STRATA_VERIFY_OFF)
+		StrataVerifyReadBuffers(operation);
 
 	/* NB: READ_DONE tracepoint was already executed in completion callback */
 }

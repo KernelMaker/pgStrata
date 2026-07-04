@@ -521,6 +521,15 @@ StrataMemTableCollect(StrataMemTable *layer,
 	StrataMemTableNode *node;
 	int		low, high, result;
 
+	/*
+	 * The returned pointer aliases node->versions, which a concurrent
+	 * StrataMemTablePut may swap out (array growth) while rotating rbtree
+	 * nodes.  In shmem mode the caller must hold the layer lock across
+	 * this call AND its use of *versions_out.  File mode is single-process
+	 * (standalone tests) and exempt.
+	 */
+	Assert(!layer->shmem_mode || LWLockHeldByMe(&layer->lock));
+
 	memset(&search_node, 0, sizeof(search_node));
 	search_node.key = *key;
 

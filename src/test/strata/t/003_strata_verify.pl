@@ -15,6 +15,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use StrataTest qw(start_after_crash);
 
 # Helper: get relfilenode info for a table
 sub get_rel_info
@@ -57,6 +58,7 @@ my $node = PostgreSQL::Test::Cluster->new('verify');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 strata_pool_size_mb = 64
 strata_l0_compaction_trigger = 0
@@ -273,7 +275,7 @@ SQL
 
 # Crash!
 $node->kill9;
-$node->start;
+start_after_crash($node);
 
 $node->safe_psql('postgres', 'CREATE EXTENSION IF NOT EXISTS test_strata_smgr');
 

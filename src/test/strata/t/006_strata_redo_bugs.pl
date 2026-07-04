@@ -74,6 +74,7 @@ my $node = PostgreSQL::Test::Cluster->new('redobugs');
 $node->init;
 $node->append_conf('postgresql.conf', <<EOF);
 strata_enabled = on
+strata_verify_reads = error
 io_method = sync
 strata_pool_size_mb = 64
 full_page_writes = on
