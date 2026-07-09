@@ -87,6 +87,8 @@
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/strata/strata_slru_ingest.h"
+#include "storage/strata/strata_timetravel.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
 #include "utils/injection_point.h"
@@ -1380,6 +1382,153 @@ GetNewMultiXactId(int nmembers, MultiXactOffset *offset)
  * but passing a true means we can return quickly without checking for
  * old updates.
  */
+/*
+ * GetMultiXactIdMembersTT
+ *		Time Travel variant of GetMultiXactIdMembers.
+ *
+ * Reads historical multixact offsets/members pages from strata layers
+ * into per-backend static buffers, leaving the shared SLRU cache
+ * untouched (installing a historical page there would poison normal
+ * backends: entries created after the target LSN are zero on it).
+ * Mirrors the private-buffer clog interception in TransactionIdGetStatus.
+ *
+ * The live range checks (oldestMultiXactId, nextMXact, nextOffset, the
+ * lock-only shortcut) don't apply at a historical LSN: the multixact was
+ * valid when the page referencing it was written, and strata layers keep
+ * SLRU history independently of live truncation.
+ *
+ * The member count normally comes from the next multixact's offset, as
+ * in the live path.  If that entry is zero on the historical page, the
+ * next multixact did not exist at the target LSN and there is no
+ * historical nextOffset counter to consult; members pages are
+ * zero-initialized and filled append-only, so collect members until an
+ * invalid xid instead.
+ */
+static int
+GetMultiXactIdMembersTT(MultiXactId multi, MultiXactMember **members)
+{
+	static char tt_offsets_page[BLCKSZ];
+	static char tt_members_page[BLCKSZ];
+	int64		pageno;
+	int64		next_pageno;
+	int64		members_pageno;
+	int			entryno;
+	MultiXactOffset offset;
+	MultiXactOffset nextMXOffset;
+	MultiXactId tmpMXact;
+	int			length;
+	int			allocated;
+	int			truelength;
+	MultiXactMember *ptr;
+
+	pageno = MultiXactIdToOffsetPage(multi);
+	entryno = MultiXactIdToOffsetEntry(multi);
+
+	if (!StrataSlruReadPage(MultiXactOffsetCtl, pageno, tt_offsets_page))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("could not read historical multixact offsets page %" PRId64 " for %u",
+						pageno, multi)));
+
+	offset = ((MultiXactOffset *) tt_offsets_page)[entryno];
+	if (offset == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("MultiXactId %u has no offset at the time travel target", multi)));
+
+	/*
+	 * The next multixact's offset bounds the member count.  Use the same
+	 * increment rule as GetNewMultiXactId (zero is reserved for "unset").
+	 */
+	tmpMXact = multi + 1;
+	if (tmpMXact < FirstMultiXactId)
+		tmpMXact = FirstMultiXactId;
+
+	next_pageno = MultiXactIdToOffsetPage(tmpMXact);
+	if (next_pageno != pageno &&
+		!StrataSlruReadPage(MultiXactOffsetCtl, next_pageno, tt_offsets_page))
+		nextMXOffset = 0;		/* page beyond recorded history: no next */
+	else
+		nextMXOffset = ((MultiXactOffset *)
+						tt_offsets_page)[MultiXactIdToOffsetEntry(tmpMXact)];
+
+	/* length < 0 selects scan-until-invalid-xid mode */
+	length = (nextMXOffset != 0) ? (int) (nextMXOffset - offset) : -1;
+
+	allocated = (length > 0) ? length : 8;
+	ptr = (MultiXactMember *) palloc(allocated * sizeof(MultiXactMember));
+
+	truelength = 0;
+	members_pageno = -1;
+	for (int i = 0; length < 0 || i < length; i++, offset++)
+	{
+		TransactionId member_xid;
+		uint32		flags;
+		int			memberoff = MXOffsetToMemberOffset(offset);
+		int			flagsoff = MXOffsetToFlagsOffset(offset);
+		int			bshift = MXOffsetToFlagsBitShift(offset);
+		int64		mpageno = MXOffsetToMemberPage(offset);
+
+		/* runaway guard for scan mode: real member counts are tiny */
+		if (truelength >= 65536)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("historical MultiXactId %u has implausibly many members", multi)));
+
+		if (mpageno != members_pageno)
+		{
+			if (!StrataSlruReadPage(MultiXactMemberCtl, mpageno, tt_members_page))
+			{
+				if (length < 0)
+					break;		/* end of recorded history */
+				ereport(ERROR,
+						(errcode(ERRCODE_INTERNAL_ERROR),
+						 errmsg("could not read historical multixact members page %" PRId64 " for %u",
+								mpageno, multi)));
+			}
+			members_pageno = mpageno;
+		}
+
+		member_xid = *(TransactionId *) (tt_members_page + memberoff);
+
+		if (!TransactionIdIsValid(member_xid))
+		{
+			/*
+			 * Offset wrapped into unused slot zero (live corner case 2),
+			 * or in scan mode the end of the members recorded by the
+			 * target LSN.
+			 */
+			if (offset == 0)
+				continue;
+			if (length < 0)
+				break;
+			continue;
+		}
+
+		if (truelength >= allocated)
+		{
+			allocated *= 2;
+			ptr = (MultiXactMember *) repalloc(ptr, allocated * sizeof(MultiXactMember));
+		}
+
+		flags = *(uint32 *) (tt_members_page + flagsoff);
+		ptr[truelength].xid = member_xid;
+		ptr[truelength].status = (flags >> bshift) & MXACT_MEMBER_XACT_BITMASK;
+		truelength++;
+	}
+
+	if (truelength == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("MultiXactId %u has no members at the time travel target", multi)));
+
+	/* members of a multixact are immutable: safe to cache across timelines */
+	mXactCachePut(multi, truelength, ptr);
+
+	*members = ptr;
+	return truelength;
+}
+
 int
 GetMultiXactIdMembers(MultiXactId multi, MultiXactMember **members,
 					  bool from_pgupgrade, bool isLockOnly)
@@ -1415,6 +1564,15 @@ GetMultiXactIdMembers(MultiXactId multi, MultiXactMember **members,
 					mxid_to_string(multi, length, *members));
 		return length;
 	}
+
+	/*
+	 * Time Travel: resolve from historical layers with private buffers,
+	 * bypassing the shared SLRU cache and the live range checks.  This
+	 * sits after the cache lookup because a multixact's members are
+	 * immutable, making cached entries valid on any timeline.
+	 */
+	if (StrataTimeTravelActive())
+		return GetMultiXactIdMembersTT(multi, members);
 
 	/* Set our OldestVisibleMXactId[] entry if we didn't already */
 	MultiXactIdSetOldestVisible();

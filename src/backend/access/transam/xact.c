@@ -60,6 +60,7 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/sinvaladt.h"
+#include "storage/strata/strata_timetravel.h"
 #include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/combocid.h"
@@ -650,6 +651,20 @@ AssignTransactionId(TransactionState s)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
 				 errmsg("cannot assign transaction IDs during a parallel operation")));
+
+	/*
+	 * Structural write barrier for Time Travel.  XactReadOnly is only
+	 * advisory (BEGIN READ WRITE or SET transaction_read_only = off
+	 * bypass it), but every data-modifying operation must assign an xid
+	 * and lands here first, outside any critical section.  Letting one
+	 * proceed would modify historical page reconstructions in local
+	 * buffers and emit WAL built from historical state.
+	 */
+	if (StrataTimeTravelActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("cannot assign a transaction ID during time travel"),
+				 errdetail("Time travel sessions are strictly read-only.")));
 
 	/*
 	 * Ensure parent(s) have XIDs, so that a child always has an XID later

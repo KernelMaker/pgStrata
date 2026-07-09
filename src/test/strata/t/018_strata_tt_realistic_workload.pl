@@ -590,7 +590,7 @@ is($node->safe_psql('postgres',
 	COMMIT;
 });
 isnt($ret, 0, "Guard: SET strata.travel_time after INSERT in same txn fails");
-like($stderr, qr/cannot activate time travel in a transaction that has already performed writes/,
+like($stderr, qr/transaction has already performed writes/,
 	"Guard: error message mentions write transaction");
 
 # SET LOCAL in a fresh BEGIN (no prior writes) → OK

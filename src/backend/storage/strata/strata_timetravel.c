@@ -28,12 +28,23 @@
 #include "storage/strata/strata_timetravel.h"
 #include "storage/strata/strata_tslsn.h"
 #include "storage/strata/strata_walingest.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
 #include "utils/datetime.h"
 #include "optimizer/cost.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
 #include "utils/timestamp.h"
+
+/*
+ * Resolved form of a strata.travel_time value, built in the check hook
+ * and applied by the assign hook (GUC "extra" mechanism).
+ */
+typedef struct StrataTravelTimeExtra
+{
+	XLogRecPtr		lsn;
+	TransactionId	next_xid;
+} StrataTravelTimeExtra;
 
 /* Per-backend Time Travel state */
 static bool strata_tt_active = false;
@@ -96,14 +107,23 @@ StrataTimeTravelReset(void)
 /* ----------------------------------------------------------------
  *	GUC check hook: strata.travel_time
  *
- *	Minimal validation only.  The heavy work (timestamp parsing,
- *	WAL catch-up, LSN resolution) is done in the assign hook to
- *	avoid memory context issues during GUC check processing.
+ *	Everything that can fail lives here: source/enabled validation,
+ *	timestamp parsing (soft errors), the written-transaction check,
+ *	and timestamp-to-LSN resolution.  The result is stashed in *extra
+ *	for the assign hook, which must never throw (it re-runs during
+ *	transaction abort when AtEOXact_GUC restores a SET LOCAL value).
  * ----------------------------------------------------------------
  */
 bool
 strata_travel_time_check(char **newval, void **extra, GucSource source)
 {
+	TimestampTz		target_ts;
+	XLogRecPtr		lsn;
+	TransactionId	next_xid;
+	Datum			tsdatum;
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	StrataTravelTimeExtra *myextra;
+
 	/* NULL or empty string means reset -- always OK */
 	if (*newval == NULL || (*newval)[0] == '\0')
 		return true;
@@ -129,6 +149,59 @@ strata_travel_time_check(char **newval, void **extra, GucSource source)
 		return false;
 	}
 
+	/*
+	 * Everything that can fail happens here, in the check hook: the assign
+	 * hook runs again during transaction abort (AtEOXact_GUC restoring a
+	 * SET LOCAL), where an ERROR would escalate.  Parse the timestamp
+	 * softly and resolve it to an LSN now; the assign hook just applies
+	 * the precomputed result from *extra.  This also freezes the value's
+	 * meaning at SET time: a rollback re-assignment must not re-derive it
+	 * under, say, a different DateStyle.
+	 */
+	if (!DirectInputFunctionCallSafe(timestamptz_in, *newval,
+									 InvalidOid, -1,
+									 (Node *) &escontext, &tsdatum))
+	{
+		GUC_check_errdetail("Invalid timestamp: \"%s\".", *newval);
+		return false;
+	}
+	target_ts = DatumGetTimestampTz(tsdatum);
+
+	/*
+	 * Block activation if the current transaction has already written
+	 * data.  A write assigns an XID lazily; a read-only transaction has
+	 * none.  This prevents the confusing mid-transaction switch where an
+	 * INSERT commits but is invisible in TT mode.
+	 */
+	if (!strata_tt_active &&
+		TransactionIdIsValid(GetCurrentTransactionIdIfAny()))
+	{
+		GUC_check_errdetail("The current transaction has already performed writes.");
+		GUC_check_errhint("Use a separate read-only transaction: BEGIN; SET LOCAL strata.travel_time = '...'; SELECT ...; COMMIT;");
+		return false;
+	}
+
+	/*
+	 * No wait for the ingest worker; TT uses whatever is already
+	 * ingested.  If the requested timestamp hasn't been ingested yet, the
+	 * lookup fails and the user gets a clear error.  To force ingestion,
+	 * call strata_wal_catch_up() first.
+	 */
+	if (!StrataTsLsnLookup(target_ts, &lsn, &next_xid))
+	{
+		GUC_check_errdetail("No committed transaction found at or before timestamp \"%s\".",
+							*newval);
+		return false;
+	}
+
+	myextra = (StrataTravelTimeExtra *)
+		guc_malloc(LOG, sizeof(StrataTravelTimeExtra));
+	if (myextra == NULL)
+		return false;
+	myextra->lsn = lsn;
+	myextra->next_xid = next_xid;
+	*extra = myextra;
+
 	return true;
 }
 
@@ -136,15 +209,13 @@ strata_travel_time_check(char **newval, void **extra, GucSource source)
 /* ----------------------------------------------------------------
  *	GUC assign hook: strata.travel_time
  *
- *	Activates or deactivates Time Travel mode.  Performs timestamp
- *	parsing, WAL catch-up, and LSN resolution here (not in the check
- *	hook) because these require full palloc / file I/O support.
+ *	Activates or deactivates Time Travel mode by applying the state
+ *	resolved by the check hook.  Must never throw.
  * ----------------------------------------------------------------
  */
 void
 strata_travel_time_assign(const char *newval, void *extra)
 {
-	TimestampTz		target_ts;
 	XLogRecPtr		lsn;
 	TransactionId	next_xid;
 
@@ -172,44 +243,19 @@ strata_travel_time_assign(const char *newval, void *extra)
 	}
 
 	/*
-	 * Parse the timestamp string via DirectFunctionCall3.
+	 * All validation, parsing, and LSN resolution happened in the check
+	 * hook; apply its precomputed result.  This hook must never throw: it
+	 * re-runs during transaction abort when AtEOXact_GUC restores a
+	 * SET LOCAL value.
 	 */
-	target_ts = DatumGetTimestampTz(
-		DirectFunctionCall3(timestamptz_in,
-							CStringGetDatum(newval),
-							ObjectIdGetDatum(InvalidOid),
-							Int32GetDatum(-1)));
-
-	/*
-	 * Block activation if the current transaction has already written data.
-	 * A write assigns an XID lazily; a read-only transaction has none.
-	 * This prevents the confusing mid-transaction switch:
-	 *   BEGIN; INSERT ...; SET strata.travel_time = '...';
-	 * where the INSERT is committed but invisible in TT mode.
-	 *
-	 * SET LOCAL at the start of a fresh BEGIN block is fine (no XID yet).
-	 * Switching between TT timestamps (already active) is also fine.
-	 */
-	if (!strata_tt_active &&
-		TransactionIdIsValid(GetCurrentTransactionIdIfAny()))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
-				 errmsg("cannot activate time travel in a transaction that has already performed writes"),
-				 errhint("Use a separate read-only transaction: BEGIN; SET LOCAL strata.travel_time = '...'; SELECT ...; COMMIT;")));
-
-	/*
-	 * No wait for the ingest worker; TT uses whatever is already
-	 * ingested.  If the requested timestamp hasn't been ingested yet,
-	 * StrataTsLsnLookup will fail and the user gets a clear error.
-	 * To force ingestion, call strata_wal_catch_up() first.
-	 */
-
-	/* Resolve timestamp to LSN */
-	if (!StrataTsLsnLookup(target_ts, &lsn, &next_xid))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("no committed transaction found at or before timestamp \"%s\"",
-						newval)));
+	if (extra == NULL)
+	{
+		/* cannot happen: the check hook always builds extra */
+		elog(WARNING, "strata.travel_time assigned without resolved state; ignoring");
+		return;
+	}
+	lsn = ((StrataTravelTimeExtra *) extra)->lsn;
+	next_xid = ((StrataTravelTimeExtra *) extra)->next_xid;
 
 	/* Save current session state before overriding */
 	if (!strata_tt_active)

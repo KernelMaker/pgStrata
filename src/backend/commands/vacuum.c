@@ -52,6 +52,7 @@
 #include "storage/lmgr.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "storage/strata/strata_timetravel.h"
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
@@ -176,6 +177,19 @@ ExecVacuum(ParseState *pstate, VacuumStmt *vacstmt, bool isTopLevel)
 	bool		only_database_stats = false;
 	MemoryContext vac_context;
 	ListCell   *lc;
+
+	/*
+	 * VACUUM ignores XactReadOnly and prunes without assigning an xid, so
+	 * the time-travel xid barrier in AssignTransactionId doesn't cover it.
+	 * In a TT session its page reads would return historical
+	 * reconstructions in local buffers — pruning those would emit WAL
+	 * built from historical state.
+	 */
+	if (StrataTimeTravelActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("cannot run %s during time travel",
+						vacstmt->is_vacuumcmd ? "VACUUM" : "ANALYZE")));
 
 	/* index_cleanup and truncate values unspecified for now */
 	params.index_cleanup = VACOPTVALUE_UNSPECIFIED;

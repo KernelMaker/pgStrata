@@ -26,6 +26,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
+#include "storage/strata/strata_timetravel.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -203,6 +204,18 @@ heap_page_prune_opt(Relation relation, Buffer buffer)
 	 * soon anyway, so this is no particular loss.
 	 */
 	if (RecoveryInProgress())
+		return;
+
+	/*
+	 * Never prune during Time Travel: the buffer holds a historical page
+	 * reconstruction in a local buffer, and pruning it would emit a real
+	 * PRUNE record built from historical line pointers — replayed onto
+	 * the current page by crash recovery and ingested into layer history.
+	 * The horizon check below also blocks this today (the TT snapshot's
+	 * published xmin makes every historical pd_prune_xid non-removable),
+	 * but that is an accident of horizon arithmetic, not a guarantee.
+	 */
+	if (StrataTimeTravelActive())
 		return;
 
 	/*

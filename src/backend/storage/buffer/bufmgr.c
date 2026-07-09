@@ -3015,6 +3015,15 @@ MarkBufferDirty(Buffer buffer)
 
 	if (BufferIsLocal(buffer))
 	{
+		/*
+		 * During Time Travel every local buffer holds a historical page
+		 * reconstruction (temp tables are unsupported under TT), so any
+		 * attempt to dirty one is a modification of history: the dirty
+		 * page would eventually be written back through smgr by
+		 * FlushLocalBuffer.  Fail loudly instead.
+		 */
+		if (StrataTimeTravelActive())
+			elog(ERROR, "cannot modify a local buffer during time travel");
 		MarkLocalBufferDirty(buffer);
 		return;
 	}

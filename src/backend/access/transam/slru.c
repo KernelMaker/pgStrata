@@ -814,15 +814,23 @@ SlruPhysicalReadPage(SlruCtl ctl, int64 pageno, int slotno)
 	int			fd;
 
 	/*
-	 * [Zhao] Strata Time Travel: read SLRU page from layers at target LSN.
-	 * On failure, set slru_errcause and return false so the caller
-	 * (SimpleLruReadPage) cleans up page state before reporting via
-	 * SlruReportIOError.
+	 * Strata Time Travel must never install a historical page into the
+	 * shared SLRU cache: the slot would carry the real page tag, so
+	 * normal backends would get cache hits on historical content
+	 * (entries created after the target LSN read as zero).  The
+	 * versioned SLRUs are intercepted above this level with per-backend
+	 * buffers (clog.c TransactionIdGetStatus, multixact.c
+	 * GetMultiXactIdMembersTT); reaching this function for one of them
+	 * under TT means an interception is missing, which must fail rather
+	 * than fall through to a current-timeline read.  Non-versioned SLRUs
+	 * (notify queue, ...) are operational state, not historical database
+	 * state, and get the normal read below.
 	 */
-	if (StrataTimeTravelActive())
+	if (StrataTimeTravelActive() &&
+		(strcmp(ctl->Dir, "pg_xact") == 0 ||
+		 strcmp(ctl->Dir, "pg_multixact/offsets") == 0 ||
+		 strcmp(ctl->Dir, "pg_multixact/members") == 0))
 	{
-		if (StrataSlruReadPage(ctl, pageno, shared->page_buffer[slotno]))
-			return true;
 		slru_errcause = SLRU_STRATA_READ_FAILED;
 		slru_errno = 0;
 		return false;
