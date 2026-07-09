@@ -44,7 +44,9 @@
 #include "storage/strata/strata_walingest_common.h"
 #include "storage/condition_variable.h"
 #include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
 static uint32 strata_ingest_wait_event = 0;
@@ -130,12 +132,44 @@ ingest_read_page(XLogReaderState *reader,
 }
 
 /* ----------------------------------------------------------------
- *	Post-record pool rotation
+ *	Freeze triggers
  *
- *	Called after each fully-ingested WAL record.  If the pool's used
- *	bytes exceed the configured target size, freeze at ingested_lsn
- *	(a clean record boundary) and rotate to a new pool.
+ *	Three events freeze the active pool, always at ingested_lsn (a
+ *	clean record boundary):
+ *
+ *	  1. Pool size: used bytes exceed the configured target
+ *	     (ingest_check_pool_rotate, after each ingested record).
+ *	  2. WAL distance: strata_freeze_wal_distance_mb of WAL passed
+ *	     since the last freeze.  Bounds the WAL pinned by
+ *	     persisted_lsn independently of pool fill.
+ *	  3. Timeout: the pool has been open for strata_freeze_timeout
+ *	     since the last freeze.  Bounds pin staleness under light
+ *	     load.
+ *
+ *	Triggers 2 and 3 fire only when the pool is non-empty: freezing
+ *	an empty pool would emit an empty layer file, and an idle system
+ *	generates almost no WAL to pin.
  * ----------------------------------------------------------------
+ */
+
+/* Worker-local trigger state, (re)established on every freeze */
+static XLogRecPtr	last_freeze_lsn = InvalidXLogRecPtr;
+static TimestampTz	last_freeze_ts = 0;
+
+/* Rate limiter for the pinned-WAL warning: once per threshold crossing */
+static bool			pin_warning_issued = false;
+
+static void
+freeze_triggers_reset(void)
+{
+	last_freeze_lsn = StrataGlobal->ingested_lsn;
+	last_freeze_ts = GetCurrentTimestamp();
+}
+
+/*
+ * Called after each fully-ingested WAL record.  If the pool's used
+ * bytes exceed the configured target size, freeze and rotate to a
+ * new pool.
  */
 static void
 ingest_check_pool_rotate(void)
@@ -158,6 +192,83 @@ ingest_check_pool_rotate(void)
 						 PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
+	}
+
+	freeze_triggers_reset();
+}
+
+/*
+ * Called once per main-loop iteration (at least every 100ms when
+ * idle).  Fires the WAL-distance and timeout triggers, and emits the
+ * pinned-WAL warning when strata_max_pinned_wal_mb is exceeded.
+ *
+ * Unlike pool rotation there is no back-pressure here: if no free
+ * pool slot is available the flush pipeline is already the
+ * bottleneck, so the attempt is simply retried on a later iteration.
+ */
+static void
+ingest_check_freeze_triggers(void)
+{
+	StrataMemPool  *pool = StrataGetActivePool();
+	XLogRecPtr		ingested = StrataGlobal->ingested_lsn;
+	bool			fire = false;
+
+	/*
+	 * Both triggers require actual progress (ingested > last_freeze_lsn):
+	 * entries can sit in the pool at LSNs the ingest cursor has not
+	 * completed yet, and freezing without progress would produce a layer
+	 * with an empty LSN range.  StrataFreezeAndEnqueue enforces the same
+	 * invariant against the open memtable's start_lsn, which also covers
+	 * freezes done by other processes behind our back.
+	 */
+	if (pool != NULL && pool->used > 0 &&
+		!XLogRecPtrIsInvalid(last_freeze_lsn) &&
+		ingested > last_freeze_lsn)
+	{
+		if (strata_freeze_wal_distance_mb > 0 &&
+			ingested >= last_freeze_lsn +
+			((uint64) strata_freeze_wal_distance_mb << 20))
+			fire = true;
+
+		if (!fire && strata_freeze_timeout > 0 &&
+			TimestampDifferenceExceeds(last_freeze_ts,
+									   GetCurrentTimestamp(),
+									   strata_freeze_timeout * 1000))
+			fire = true;
+	}
+
+	if (fire && StrataFreezeAndEnqueue(ingested) >= 0)
+		freeze_triggers_reset();
+
+	/*
+	 * Warn-and-hold: the pin is never released (recycling WAL before
+	 * persisted_lsn would make the layer store unrebuildable after a
+	 * crash), so past the threshold all we do is warn, once per
+	 * crossing.
+	 */
+	if (strata_max_pinned_wal_mb >= 0)
+	{
+		XLogRecPtr	flushed = GetFlushRecPtr(NULL);
+		XLogRecPtr	retention = StrataGetRetentionLsn();
+		uint64		pinned = 0;
+
+		if (!XLogRecPtrIsInvalid(retention) && flushed > retention)
+			pinned = flushed - retention;
+
+		if (pinned > ((uint64) strata_max_pinned_wal_mb << 20))
+		{
+			if (!pin_warning_issued)
+			{
+				elog(WARNING, "strata: pinned WAL %lu MB exceeds strata_max_pinned_wal_mb (%d MB); "
+					 "WAL recycling is blocked until flushes advance persisted_lsn (%X/%X)",
+					 (unsigned long) (pinned >> 20),
+					 strata_max_pinned_wal_mb,
+					 LSN_FORMAT_ARGS(StrataGlobal->persisted_lsn));
+				pin_warning_issued = true;
+			}
+		}
+		else
+			pin_warning_issued = false;
 	}
 }
 
@@ -344,6 +455,13 @@ StrataIngestWorkerMain(Datum main_arg)
 
 	XLogBeginRead(reader, StrataGlobal->ingested_lsn);
 
+	/*
+	 * Baseline for the WAL-distance and timeout triggers: pretend the
+	 * last freeze happened right here.  Everything below ingested_lsn
+	 * is covered by persisted layers plus the catch-up that just ran.
+	 */
+	freeze_triggers_reset();
+
 	/* Main loop: continuously read and ingest WAL */
 	for (;;)
 	{
@@ -351,6 +469,12 @@ StrataIngestWorkerMain(Datum main_arg)
 
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
+
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 
 		/* Process available WAL records */
 		while ((record = XLogReadRecord(reader, &errormsg)) != NULL)
@@ -427,6 +551,9 @@ StrataIngestWorkerMain(Datum main_arg)
 						 LSN_FORMAT_ARGS(ingested));
 			}
 		}
+
+		/* Light-load freeze triggers and pinned-WAL warning */
+		ingest_check_freeze_triggers();
 
 		if (!made_progress)
 		{

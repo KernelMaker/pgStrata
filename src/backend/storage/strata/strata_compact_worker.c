@@ -28,6 +28,7 @@
 #include "storage/strata/strata_global.h"
 #include "storage/strata/strata_image.h"
 #include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -82,6 +83,12 @@ StrataCompactWorkerMain(Datum main_arg)
 
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
+
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 
 		/* Check if L0 count has reached the compaction trigger (0 = disabled) */
 		LWLockAcquire(&StrataGlobal->global_lock, LW_SHARED);

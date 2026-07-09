@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "access/xlog.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
 #include "storage/lwlock.h"
@@ -50,6 +51,9 @@ char   *strata_retention_period = NULL;		/* retention window (NULL = disabled) *
 int		strata_image_creation_threshold = 3;	/* delta stack height; 0 = disabled */
 int		strata_image_check_distance_mb = 0;		/* 0 = auto: 2 x pool size */
 int		strata_image_preempt_l0 = 0;			/* 0 = auto: 3 x l0 trigger */
+int		strata_freeze_wal_distance_mb = 256;	/* 0 = disabled */
+int		strata_freeze_timeout = 300;			/* seconds; 0 = disabled */
+int		strata_max_pinned_wal_mb = -1;			/* -1 = no warning */
 
 /*
  * GUC check hook for strata.retention_period.
@@ -707,12 +711,23 @@ StrataLoadLayerManifest(void)
  * at clean record boundaries (freeze_lsn = ingested_lsn), so the
  * invariant persisted_lsn <= ingested_lsn holds naturally.  We return
  * persisted_lsn: WAL before this point has been captured in layer files.
+ *
+ * Before the first flush ever lands, persisted_lsn is Invalid but a
+ * restart resets ingested_lsn to Invalid too, making StrataWalCatchUp
+ * re-read from segment 1.  Everything must therefore be pinned in that
+ * state; returning Invalid here would let checkpoints recycle segments
+ * a later catch-up needs.  The pin relaxes to persisted_lsn as soon as
+ * the first flush lands (durably: persisted_lsn is rebuilt from the
+ * layer manifest on restart).
  */
 XLogRecPtr
 StrataGetRetentionLsn(void)
 {
 	if (!strata_enabled || StrataGlobal == NULL)
 		return InvalidXLogRecPtr;
+
+	if (XLogRecPtrIsInvalid(StrataGlobal->persisted_lsn))
+		return (XLogRecPtr) wal_segment_size;	/* segment 1: catch-up start */
 
 	return StrataGlobal->persisted_lsn;
 }

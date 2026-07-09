@@ -222,6 +222,9 @@ extern char *strata_retention_period;		/* retention window (interval string) */
 extern int	strata_image_creation_threshold;	/* delta stack height that triggers reimaging */
 extern int	strata_image_check_distance_mb;		/* WAL MB between image-trigger evaluations */
 extern int	strata_image_preempt_l0;			/* L0 count at which image generation yields */
+extern int	strata_freeze_wal_distance_mb;		/* WAL MB since last freeze that triggers a freeze */
+extern int	strata_freeze_timeout;				/* seconds since last freeze that triggers a freeze */
+extern int	strata_max_pinned_wal_mb;			/* pinned-WAL warning threshold */
 
 /*
  * Per-backend work buffers: preallocated page-sized scratch buffers

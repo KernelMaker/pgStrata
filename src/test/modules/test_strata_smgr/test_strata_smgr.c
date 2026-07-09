@@ -177,10 +177,16 @@ PG_FUNCTION_INFO_V1(test_strata_persisted_lsn);
 Datum
 test_strata_persisted_lsn(PG_FUNCTION_ARGS)
 {
-	XLogRecPtr	lsn;
+	XLogRecPtr	lsn = InvalidXLogRecPtr;
 	char		buf[64];
 
-	lsn = StrataGetRetentionLsn();
+	/*
+	 * Report persisted_lsn itself, not StrataGetRetentionLsn(): the
+	 * retention LSN diverges from persisted_lsn before the first flush
+	 * (it pins from segment 1 while persisted_lsn is still Invalid).
+	 */
+	if (strata_enabled && StrataGlobal != NULL)
+		lsn = StrataGlobal->persisted_lsn;
 	if (XLogRecPtrIsInvalid(lsn))
 		PG_RETURN_TEXT_P(cstring_to_text("0/0"));
 

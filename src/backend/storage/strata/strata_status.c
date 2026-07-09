@@ -16,12 +16,13 @@
  */
 #include "postgres.h"
 
+#include "access/xlog.h"
 #include "funcapi.h"
 #include "utils/builtins.h"
 #include "utils/pg_lsn.h"
 #include "storage/strata/strata_global.h"
 
-#define PG_STRATA_STATUS_COLS	15
+#define PG_STRATA_STATUS_COLS	16
 
 Datum		pg_strata_status(PG_FUNCTION_ARGS);
 
@@ -115,6 +116,19 @@ pg_strata_status(PG_FUNCTION_ARGS)
 		/* Column 14: image layer count */
 		values[14] = Int32GetDatum(StrataGlobal->file_map.num_images);
 		nulls[14] = false;
+
+		/* Column 15: WAL held back from recycling, in MB */
+		{
+			XLogRecPtr	flushed = GetFlushRecPtr(NULL);
+			XLogRecPtr	retention = StrataGetRetentionLsn();
+			uint64		pinned = 0;
+
+			if (!XLogRecPtrIsInvalid(retention) && flushed > retention)
+				pinned = flushed - retention;
+
+			values[15] = Int64GetDatum((int64) (pinned >> 20));
+			nulls[15] = false;
+		}
 	}
 
 	htup = heap_form_tuple(tupdesc, values, nulls);

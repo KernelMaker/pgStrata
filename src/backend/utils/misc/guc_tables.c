@@ -3976,6 +3976,43 @@ struct config_int ConfigureNamesInt[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"strata_freeze_wal_distance_mb", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("WAL megabytes since the last freeze that trigger freezing the active pool."),
+			gettext_noop("Bounds the WAL retained for in-memory layer rebuild "
+						 "independently of pool fill. 0 disables the trigger."),
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_MB
+		},
+		&strata_freeze_wal_distance_mb,
+		256, 0, 1048576,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_freeze_timeout", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Maximum time a non-empty strata pool stays open before being frozen."),
+			gettext_noop("Bounds how stale persisted_lsn (and thus the WAL pin) can "
+						 "get under light load. 0 disables the trigger."),
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_S
+		},
+		&strata_freeze_timeout,
+		300, 0, 86400,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"strata_max_pinned_wal_mb", PGC_SIGHUP, RESOURCES_DISK,
+			gettext_noop("Pinned WAL megabytes above which strata emits a warning."),
+			gettext_noop("The pin is never released: recycling WAL before persisted_lsn "
+						 "would make the layer store unrebuildable after a crash. "
+						 "-1 disables the warning."),
+			GUC_NOT_IN_SAMPLE | GUC_UNIT_MB
+		},
+		&strata_max_pinned_wal_mb,
+		-1, -1, 1048576,
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, 0, 0, 0, NULL, NULL, NULL

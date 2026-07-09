@@ -243,6 +243,17 @@ StrataFreezeAndEnqueue(XLogRecPtr freeze_lsn)
 	}
 
 	/*
+	 * Refuse a freeze that would cover no WAL: the memtable opened at
+	 * this LSN (or later), so the resulting layer would have an empty
+	 * LSN range.  Entries can land in the pool without ingested_lsn
+	 * advancing (e.g. the SLRU sync-ingest fallback), so a non-empty
+	 * pool does not imply progress.  The caller retries once more WAL
+	 * has been ingested.
+	 */
+	if (freeze_lsn <= old_layer->start_lsn)
+		return -1;
+
+	/*
 	 * Step 1: Find a FREE pool slot BEFORE freezing.  If no free pool
 	 * is available, return -1 without modifying any state.  The caller
 	 * waits on pool_free_cv and retries.
@@ -510,6 +521,15 @@ StrataFlushLayerAtLsn(XLogRecPtr freeze_lsn)
 		if (freeze_lsn == InvalidXLogRecPtr)
 			freeze_lsn = 1;
 	}
+
+	/*
+	 * Nothing ingested since the memtable opened: there is no WAL range
+	 * to flush.  Freezing here would produce a layer with an empty LSN
+	 * range (and trip the start_lsn < end_lsn invariant), so report
+	 * success with zero entries instead.
+	 */
+	if (freeze_lsn <= old_layer->start_lsn)
+		return 0;
 
 	/*
 	 * Step 1: Find a FREE pool slot BEFORE freezing.

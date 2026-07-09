@@ -28,6 +28,7 @@
 #include "storage/strata/strata_global.h"
 #include "storage/strata/strata_filemap.h"
 #include "tcop/tcopprot.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -78,6 +79,12 @@ StrataFlushWorkerMain(Datum main_arg)
 
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
+
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 
 		/* Dequeue one frozen pool slot */
 		LWLockAcquire(&StrataGlobal->global_lock, LW_EXCLUSIVE);
