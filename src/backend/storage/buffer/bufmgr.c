@@ -3016,11 +3016,13 @@ MarkBufferDirty(Buffer buffer)
 	if (BufferIsLocal(buffer))
 	{
 		/*
-		 * During Time Travel every local buffer holds a historical page
-		 * reconstruction (temp tables are unsupported under TT), so any
-		 * attempt to dirty one is a modification of history: the dirty
-		 * page would eventually be written back through smgr by
-		 * FlushLocalBuffer.  Fail loudly instead.
+		 * Backstop for the exclusive-lock barrier above: during Time
+		 * Travel a local buffer holds a historical page, and a dirty one
+		 * would eventually be written back through smgr by
+		 * FlushLocalBuffer.  Reaching this point means a caller modified
+		 * the page without taking the exclusive lock.  Callers are inside
+		 * a critical section here, so this escalates to PANIC, which is
+		 * still preferable to writing history.
 		 */
 		if (StrataTimeTravelActive())
 			elog(ERROR, "cannot modify a local buffer during time travel");
@@ -5671,6 +5673,23 @@ UnlockBuffers(void)
 }
 
 /*
+ * During Time Travel every local buffer holds a historical page
+ * reconstruction (temp tables are unsupported under TT).  An exclusive
+ * content lock is taken only to modify a page, and always before the
+ * caller enters its critical section, so this is where a modification
+ * of history fails cleanly.
+ */
+static void
+CheckTimeTravelLocalBufferWrite(void)
+{
+	if (StrataTimeTravelActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("cannot modify a historical page during time travel"),
+				 errdetail("Time travel sessions are strictly read-only.")));
+}
+
+/*
  * Acquire or release the content_lock for the buffer.
  */
 void
@@ -5680,7 +5699,11 @@ LockBuffer(Buffer buffer, int mode)
 
 	Assert(BufferIsPinned(buffer));
 	if (BufferIsLocal(buffer))
+	{
+		if (mode == BUFFER_LOCK_EXCLUSIVE)
+			CheckTimeTravelLocalBufferWrite();
 		return;					/* local buffers need no lock */
+	}
 
 	buf = GetBufferDescriptor(buffer - 1);
 
@@ -5706,7 +5729,10 @@ ConditionalLockBuffer(Buffer buffer)
 
 	Assert(BufferIsPinned(buffer));
 	if (BufferIsLocal(buffer))
+	{
+		CheckTimeTravelLocalBufferWrite();
 		return true;			/* act as though we got it */
+	}
 
 	buf = GetBufferDescriptor(buffer - 1);
 
@@ -5775,7 +5801,10 @@ LockBufferForCleanup(Buffer buffer)
 
 	/* Nobody else to wait for */
 	if (BufferIsLocal(buffer))
+	{
+		CheckTimeTravelLocalBufferWrite();
 		return;
+	}
 
 	bufHdr = GetBufferDescriptor(buffer - 1);
 
@@ -5934,6 +5963,7 @@ ConditionalLockBufferForCleanup(Buffer buffer)
 
 	if (BufferIsLocal(buffer))
 	{
+		CheckTimeTravelLocalBufferWrite();
 		refcount = LocalRefCount[-buffer - 1];
 		/* There should be exactly one pin */
 		Assert(refcount > 0);

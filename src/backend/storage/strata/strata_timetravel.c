@@ -44,6 +44,7 @@ typedef struct StrataTravelTimeExtra
 {
 	XLogRecPtr		lsn;
 	TransactionId	next_xid;
+	TransactionId	oldest_xid;		/* from the checkpoint at or before lsn */
 } StrataTravelTimeExtra;
 
 /* Per-backend Time Travel state */
@@ -65,7 +66,8 @@ bool smgr_force_sync_reads = false;
 
 /* Forward declaration */
 static void StrataSetupTimeTravelSnapshot(XLogRecPtr target_lsn,
-										  TransactionId next_xid);
+										  TransactionId next_xid,
+										  TransactionId oldest_xid);
 
 
 /* ----------------------------------------------------------------
@@ -109,7 +111,8 @@ StrataTimeTravelReset(void)
  *
  *	Everything that can fail lives here: source/enabled validation,
  *	timestamp parsing (soft errors), the written-transaction check,
- *	and timestamp-to-LSN resolution.  The result is stashed in *extra
+ *	timestamp-to-LSN resolution, and the checkpoint lookup that seeds
+ *	the synthetic snapshot.  The result is stashed in *extra
  *	for the assign hook, which must never throw (it re-runs during
  *	transaction abort when AtEOXact_GUC restores a SET LOCAL value).
  * ----------------------------------------------------------------
@@ -120,6 +123,7 @@ strata_travel_time_check(char **newval, void **extra, GucSource source)
 	TimestampTz		target_ts;
 	XLogRecPtr		lsn;
 	TransactionId	next_xid;
+	CheckPoint		cp;
 	Datum			tsdatum;
 	ErrorSaveContext escontext = {T_ErrorSaveContext};
 	StrataTravelTimeExtra *myextra;
@@ -194,12 +198,25 @@ strata_travel_time_check(char **newval, void **extra, GucSource source)
 		return false;
 	}
 
+	/*
+	 * The synthetic snapshot's xmin comes from the most recent checkpoint
+	 * at or before the target LSN.  Resolve it here as well: the assign
+	 * hook cannot report a failure.
+	 */
+	if (!StrataReadCheckpointAtLsn(lsn, &cp))
+	{
+		GUC_check_errdetail("No checkpoint found at or before LSN %X/%X for timestamp \"%s\".",
+							LSN_FORMAT_ARGS(lsn), *newval);
+		return false;
+	}
+
 	myextra = (StrataTravelTimeExtra *)
 		guc_malloc(LOG, sizeof(StrataTravelTimeExtra));
 	if (myextra == NULL)
 		return false;
 	myextra->lsn = lsn;
 	myextra->next_xid = next_xid;
+	myextra->oldest_xid = cp.oldestXid;
 	*extra = myextra;
 
 	return true;
@@ -218,6 +235,7 @@ strata_travel_time_assign(const char *newval, void *extra)
 {
 	XLogRecPtr		lsn;
 	TransactionId	next_xid;
+	TransactionId	oldest_xid;
 
 	if (newval == NULL || newval[0] == '\0')
 	{
@@ -256,6 +274,7 @@ strata_travel_time_assign(const char *newval, void *extra)
 	}
 	lsn = ((StrataTravelTimeExtra *) extra)->lsn;
 	next_xid = ((StrataTravelTimeExtra *) extra)->next_xid;
+	oldest_xid = ((StrataTravelTimeExtra *) extra)->oldest_xid;
 
 	/* Save current session state before overriding */
 	if (!strata_tt_active)
@@ -290,7 +309,7 @@ strata_travel_time_assign(const char *newval, void *extra)
 	max_parallel_workers_per_gather = 0;
 
 	/* Build synthetic MVCC snapshot */
-	StrataSetupTimeTravelSnapshot(lsn, next_xid);
+	StrataSetupTimeTravelSnapshot(lsn, next_xid, oldest_xid);
 
 	/*
 	 * Invalidate relcache and catcache so they rebuild from historical
@@ -321,7 +340,8 @@ strata_travel_time_assign(const char *newval, void *extra)
  *	The CLOG at the target LSN has the definitive answer for each XID.
  *
  *	Snapshot:
- *	  xmin = checkpoint.oldestXid (safe lower bound)
+ *	  xmin = checkpoint.oldestXid (safe lower bound; the check hook
+ *	         resolved it, so nothing here can fail)
  *	  xmax = accumulated nextXid from ts-lsn index
  *	  xcnt = 0 (no in-progress XIDs at a commit boundary)
  *
@@ -334,21 +354,13 @@ strata_travel_time_assign(const char *newval, void *extra)
 
 static void
 StrataSetupTimeTravelSnapshot(XLogRecPtr target_lsn,
-							  TransactionId next_xid)
+							  TransactionId next_xid,
+							  TransactionId oldest_xid)
 {
-	CheckPoint	cp;
-
-	/* Read the most recent checkpoint at or before target LSN */
-	if (!StrataReadCheckpointAtLsn(target_lsn, &cp))
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("strata: cannot read checkpoint at target LSN %X/%X",
-						LSN_FORMAT_ARGS(target_lsn))));
-
 	/* Build the synthetic snapshot */
 	memset(&strata_tt_snapshot_data, 0, sizeof(SnapshotData));
 	strata_tt_snapshot_data.snapshot_type = SNAPSHOT_MVCC;
-	strata_tt_snapshot_data.xmin = cp.oldestXid;
+	strata_tt_snapshot_data.xmin = oldest_xid;
 	strata_tt_snapshot_data.xmax = next_xid;
 	strata_tt_snapshot_data.xip = NULL;
 	strata_tt_snapshot_data.xcnt = 0;
@@ -366,7 +378,7 @@ StrataSetupTimeTravelSnapshot(XLogRecPtr target_lsn,
 
 	elog(LOG, "strata: Time Travel snapshot constructed: "
 		 "xmin=%u xmax=%u at LSN %X/%X",
-		 cp.oldestXid, next_xid,
+		 oldest_xid, next_xid,
 		 LSN_FORMAT_ARGS(target_lsn));
 }
 

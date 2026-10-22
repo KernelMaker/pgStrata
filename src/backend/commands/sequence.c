@@ -48,6 +48,7 @@
 #include "utils/resowner.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
+#include "storage/strata/strata_timetravel.h"
 
 
 /*
@@ -1195,7 +1196,16 @@ read_seq_tuple(Relation rel, Buffer *buf, HeapTuple seqdatatuple)
 	Form_pg_sequence_data seq;
 
 	*buf = ReadBuffer(rel, 0);
-	LockBuffer(*buf, BUFFER_LOCK_EXCLUSIVE);
+
+	/*
+	 * A time-traveling session reads a historical page that is never
+	 * modified, so a share lock is enough and keeps the read-only callers
+	 * (pg_sequence_last_value and friends) clear of the exclusive-lock
+	 * barrier on historical pages.  The writers that come through here
+	 * assign an xid before touching the page and are stopped there.
+	 */
+	LockBuffer(*buf, StrataTimeTravelActive() ? BUFFER_LOCK_SHARE
+			   : BUFFER_LOCK_EXCLUSIVE);
 
 	page = BufferGetPage(*buf);
 	sm = (sequence_magic *) PageGetSpecialPointer(page);

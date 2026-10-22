@@ -105,6 +105,7 @@
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
+#include "storage/strata/strata_timetravel.h"
 
 /*
  * Directory where Two-phase commit files reside within PGDATA
@@ -1512,6 +1513,18 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	 * Validate the GID, and lock the GXACT to ensure that two backends do not
 	 * try to commit the same GID at once.
 	 */
+	/*
+	 * Finishing a prepared transaction assigns no xid, so the xid barrier
+	 * never sees it, yet it writes clog and WAL from inside a critical
+	 * section.  A time-traveling session must not do that.
+	 */
+	if (StrataTimeTravelActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("cannot execute %s during time travel",
+						isCommit ? "COMMIT PREPARED" : "ROLLBACK PREPARED"),
+				 errdetail("Time travel sessions are strictly read-only.")));
+
 	gxact = LockGXact(gid, GetUserId());
 	proc = GetPGProcByNumber(gxact->pgprocno);
 	xid = gxact->xid;
