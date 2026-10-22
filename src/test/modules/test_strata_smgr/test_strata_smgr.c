@@ -2576,7 +2576,33 @@ test_strata_snapshot_stale_reader(PG_FUNCTION_ARGS)
 
 	PG_RETURN_BOOL(true);
 }
-#endif
+#else							/* !USE_ASSERT_CHECKING */
+
+/*
+ * The extension script declares these functions unconditionally, and
+ * CREATE FUNCTION resolves the symbol at creation time, so a build
+ * without assertions still needs the entry points.  The SQL callers
+ * guard on debug_assertions and never reach them.
+ */
+PG_FUNCTION_INFO_V1(test_strata_memtable_poison_test);
+PG_FUNCTION_INFO_V1(test_strata_snapshot_stale_reader);
+
+Datum
+test_strata_memtable_poison_test(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR,
+			(errmsg("strata_memtable_poison_test requires an assert-enabled build")));
+	PG_RETURN_BOOL(false);
+}
+
+Datum
+test_strata_snapshot_stale_reader(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR,
+			(errmsg("strata_snapshot_stale_reader_test requires an assert-enabled build")));
+	PG_RETURN_BOOL(false);
+}
+#endif							/* USE_ASSERT_CHECKING */
 
 #ifdef USE_ASSERT_CHECKING
 extern bool strata_debug_verify_corrupt;

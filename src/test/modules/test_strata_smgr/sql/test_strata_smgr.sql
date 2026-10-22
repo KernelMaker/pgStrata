@@ -34,7 +34,9 @@ SELECT strata_persisted_lsn() AS persisted_lsn;
 CREATE TABLE strata_test (id int, val text);
 
 -- Get the relation's physical identifiers
-SELECT c.reltablespace AS spc,
+-- reltablespace is 0 for the default tablespace, but layer keys carry
+-- the real tablespace OID from WAL block references.
+SELECT COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace) AS spc,
        d.oid AS db,
        c.relfilenode AS rel
 FROM pg_class c, pg_database d
@@ -43,7 +45,9 @@ WHERE c.relname = 'strata_test'
 
 -- Relation size key should exist in layers with nblocks = 0
 -- (Main fork, forknum = 0)
+SELECT strata_wal_catch_up();
 SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) >= 0 AS main_fork_tracked;
+SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) AS nblocks_after_create;
 
 -- ================================================================
 -- Test 5: INSERT causes page data to enter the in-memory layer
@@ -53,6 +57,7 @@ SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) >= 0 AS main_fork_tracked;
 SELECT strata_pool_bytes_used() AS pre_insert_pool \gset
 
 INSERT INTO strata_test VALUES (1, 'hello'), (2, 'world');
+SELECT strata_wal_catch_up();
 
 -- Pool usage should have grown (WAL ingest captured page data)
 SELECT strata_pool_bytes_used() > :pre_insert_pool AS pool_grew_after_insert;
@@ -61,12 +66,17 @@ SELECT strata_pool_bytes_used() > :pre_insert_pool AS pool_grew_after_insert;
 -- (heap data goes into block 0 for small tables)
 SELECT strata_open_layer_has_key(:spc, :db, :rel, 0, 0) AS block0_in_layer;
 
--- Verify it's stored as will_init (FPI -- first write after checkpoint)
 SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).found AS page_found;
-SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).will_init AS page_is_fpi;
 
--- Page data should be BLCKSZ (8192 bytes) for an FPI
-SELECT (strata_open_layer_page_info(:spc, :db, :rel, 0, 0)).data_len AS page_data_len;
+-- Each VALUES row is its own heap insert record, so block 0 carries two
+-- versions.  The first write initializes the page: a will-init block
+-- reference, which also suppresses the full-page image, so both
+-- versions are stored as raw record deltas.
+SELECT strata_version_count(:spc, :db, :rel, 0, 0) AS block0_versions;
+SELECT will_init AS first_is_will_init, data_len BETWEEN 1 AND 8191 AS first_is_delta
+FROM strata_version_info(:spc, :db, :rel, 0, 0, 0);
+SELECT will_init AS second_is_will_init, data_len BETWEEN 1 AND 8191 AS second_is_delta
+FROM strata_version_info(:spc, :db, :rel, 0, 0, 1);
 
 -- ================================================================
 -- Test 6: Relation size tracking -- nblocks increases after extend
@@ -77,6 +87,7 @@ SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) >= 1 AS nblocks_ge_1;
 
 -- Insert more data to force relation extension
 INSERT INTO strata_test SELECT i, repeat('x', 200) FROM generate_series(1, 500) i;
+SELECT strata_wal_catch_up();
 
 -- Nblocks should have increased
 SELECT strata_open_layer_relsize(:spc, :db, :rel, 0) > 1 AS nblocks_gt_1;
@@ -97,9 +108,10 @@ SELECT strata_open_layer_has_key(:spc, :db, :rel, 0, 1) AS block1_in_layer;
 -- Test 8: CREATE INDEX creates index pages in the layer
 -- ================================================================
 CREATE INDEX strata_test_idx ON strata_test (id);
+SELECT strata_wal_catch_up();
 
 -- Get index relation info
-SELECT c.reltablespace AS idx_spc,
+SELECT COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace) AS idx_spc,
        d.oid AS idx_db,
        c.relfilenode AS idx_rel
 FROM pg_class c, pg_database d
@@ -116,6 +128,7 @@ SELECT strata_open_layer_has_key(:idx_spc, :idx_db, :idx_rel, 0, 0) AS index_blo
 -- Test 9: TRUNCATE updates relation size
 -- ================================================================
 TRUNCATE strata_test;
+SELECT strata_wal_catch_up();
 
 -- After truncate, the relfilenode changes -- get new one
 SELECT c.relfilenode AS new_rel
@@ -141,8 +154,9 @@ CREATE TABLE strata_fsm_test (id int);
 INSERT INTO strata_fsm_test SELECT generate_series(1, 1000);
 DELETE FROM strata_fsm_test WHERE id > 500;
 VACUUM strata_fsm_test;
+SELECT strata_wal_catch_up();
 
-SELECT c.reltablespace AS fsm_spc,
+SELECT COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace) AS fsm_spc,
        d.oid AS fsm_db,
        c.relfilenode AS fsm_rel
 FROM pg_class c, pg_database d
@@ -192,11 +206,15 @@ SELECT strata_tslsn_get_max_xid() > :xid_before AS max_xid_advanced_after_ingest
 -- The test uses a debug inject flag and is only meaningful in
 -- assert builds.  The CASE expression short-circuits on non-assert
 -- builds so the output row stays stable regardless of build flavor.
+-- The simulated exhaustion emits a WARNING in assert builds only, so
+-- client messages are silenced to keep the output identical.
+SET client_min_messages = 'error';
 SELECT CASE
     WHEN current_setting('debug_assertions')::boolean
     THEN strata_memtable_poison_test()
     ELSE true
 END AS poisoned_node_recovery_works;
+RESET client_min_messages;
 
 -- ================================================================
 -- Test 14: ts-lsn blob round-trip (timestamp -> next_xid)

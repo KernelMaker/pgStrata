@@ -75,7 +75,8 @@ like($out, qr/100/, 'session is back in TT mode after rolled-back deactivation')
 	SET strata.travel_time = 'not a timestamp';
 	SELECT v FROM guc_test WHERE id = 1;
 }, on_error_stop => 0);
-like($err, qr/invalid|syntax/i, 'garbage travel_time is rejected');
+like($err, qr/Invalid timestamp: "not a timestamp"/,
+	'garbage travel_time is rejected by the check hook');
 like($out, qr/200/, 'session unaffected by rejected value');
 
 # Server must have survived everything.
