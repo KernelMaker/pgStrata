@@ -45,6 +45,15 @@ extern int	StrataFlushLayerAtLsn(XLogRecPtr freeze_lsn);
  *
  * Returns the pool slot index that was frozen, or -1 on error.
  */
+/*
+ * StrataFreezeAndEnqueue failure codes.  NO_POOL clears once the flush
+ * worker frees a slot; NO_WAL clears only once more WAL has been
+ * ingested past the open memtable's start, so a caller that ingests
+ * must not wait for it.
+ */
+#define STRATA_FREEZE_NO_POOL	(-1)
+#define STRATA_FREEZE_NO_WAL	(-2)
+
 extern int	StrataFreezeAndEnqueue(XLogRecPtr freeze_lsn);
 
 /*

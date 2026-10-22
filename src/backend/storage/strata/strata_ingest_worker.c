@@ -180,8 +180,25 @@ ingest_check_pool_rotate(void)
 		return;
 
 	/* Freeze at ingested_lsn: the last fully-completed record */
-	while (StrataFreezeAndEnqueue(StrataGlobal->ingested_lsn) < 0)
+	for (;;)
 	{
+		int		rc = StrataFreezeAndEnqueue(StrataGlobal->ingested_lsn);
+
+		if (rc >= 0)
+			break;
+
+		/*
+		 * The open memtable starts at or beyond ingested_lsn, which
+		 * happens after a mid-record rotation chose its freeze LSN past
+		 * the record's end.  Nothing this loop could wait for changes
+		 * that; the pool stays over target until the next record moves
+		 * ingested_lsn past the memtable start, and the rotation is
+		 * retried after it.  The overshoot is bounded by what a single
+		 * record adds to the pool.
+		 */
+		if (rc == STRATA_FREEZE_NO_WAL)
+			return;
+
 		/*
 		 * No free pool (back-pressure).  Wait for the flush worker
 		 * to free a pool.

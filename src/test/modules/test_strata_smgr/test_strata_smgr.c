@@ -2769,3 +2769,19 @@ test_strata_page_checksum(PG_FUNCTION_ARGS)
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
 }
+
+/*
+ * strata_flush_at_lsn(lsn) -- synchronous flush at an explicit LSN.
+ *
+ * Mirrors the mid-record rotation done while ingesting a database copy,
+ * where the freeze LSN is chosen ahead of the ingest cursor.
+ */
+PG_FUNCTION_INFO_V1(test_strata_flush_at_lsn);
+
+Datum
+test_strata_flush_at_lsn(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	lsn = PG_GETARG_LSN(0);
+
+	PG_RETURN_INT32(StrataFlushLayerAtLsn(lsn));
+}

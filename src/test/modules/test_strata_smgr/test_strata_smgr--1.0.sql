@@ -310,3 +310,10 @@ CREATE FUNCTION strata_page_checksum(
 	OUT valid boolean, OUT checksum bigint, OUT floor_lsn pg_lsn)
 	RETURNS record
 	AS 'MODULE_PATHNAME', 'test_strata_page_checksum' LANGUAGE C STRICT;
+
+-- Freeze and flush the open memtable at an explicit LSN, the way the
+-- database-copy ingest path rotates pools mid-record.  Returns the
+-- number of entries flushed, or 0 when the freeze would cover no WAL.
+CREATE FUNCTION strata_flush_at_lsn(lsn pg_lsn)
+	RETURNS integer STRICT
+	AS 'MODULE_PATHNAME', 'test_strata_flush_at_lsn' LANGUAGE C;

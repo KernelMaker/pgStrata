@@ -215,7 +215,9 @@ strata_flush_queue_dequeue(void)
  *		Freeze the current open memtable, add to frozen_memtables[], create
  *		a new open memtable, and enqueue the frozen slot for background flush.
  *
- * Returns the pool slot index that was frozen, or -1 on error.
+ * Returns the pool slot index that was frozen, STRATA_FREEZE_NO_WAL when
+ * the freeze would cover no WAL, or STRATA_FREEZE_NO_POOL when no free
+ * pool slot exists (and for the other, unexpected, failures).
  */
 int
 StrataFreezeAndEnqueue(XLogRecPtr freeze_lsn)
@@ -246,12 +248,14 @@ StrataFreezeAndEnqueue(XLogRecPtr freeze_lsn)
 	 * Refuse a freeze that would cover no WAL: the memtable opened at
 	 * this LSN (or later), so the resulting layer would have an empty
 	 * LSN range.  Entries can land in the pool without ingested_lsn
-	 * advancing (e.g. the SLRU sync-ingest fallback), so a non-empty
-	 * pool does not imply progress.  The caller retries once more WAL
-	 * has been ingested.
+	 * advancing (e.g. the SLRU sync-ingest fallback), and a mid-record
+	 * rotation of the database-copy path opens the memtable past the
+	 * record's end, so a non-empty pool does not imply progress.  Only
+	 * ingesting more WAL clears this; it is reported distinctly so the
+	 * ingest worker does not wait for it.
 	 */
 	if (freeze_lsn <= old_layer->start_lsn)
-		return -1;
+		return STRATA_FREEZE_NO_WAL;
 
 	/*
 	 * Step 1: Find a FREE pool slot BEFORE freezing.  If no free pool
