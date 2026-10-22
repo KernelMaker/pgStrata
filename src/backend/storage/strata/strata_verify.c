@@ -27,13 +27,13 @@
 #include "postgres.h"
 
 #include "access/bufmask.h"
+#include "access/gist.h"
 #include "access/hash.h"
 #include "access/heapam_xlog.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/nbtxlog.h"
 #include "access/xact.h"
-#include "commands/sequence.h"
 #include "access/xlog.h"
 #include "common/pg_prng.h"
 #include "miscadmin.h"
@@ -78,11 +78,10 @@ bool		strata_debug_verify_corrupt = false;
  * solves with the per-resource-manager mask functions, so reuse them.
  *
  * The page's resource manager is inferred from the special-space
- * size: heap pages have none (pd_special == BLCKSZ), nbtree pages
- * carry a BTPageOpaqueData, sequences a 4-byte magic.  Pages of
- * resource managers the redo engine does not support never reach the
- * comparison (their reconstruction fails and is counted as skipped),
- * so a wrong guess here cannot fail a page that would otherwise pass.
+ * size: heap pages have none (pd_special == BLCKSZ) and nbtree pages
+ * carry a BTPageOpaqueData.  StrataVerifyPage admits only those two
+ * layouts, so any other size here means the layout bounds check above
+ * passed on a page that is not ours to judge; mask conservatively.
  */
 static void
 strata_verify_normalize(Page page, BlockNumber blkno)
@@ -102,8 +101,6 @@ strata_verify_normalize(Page page, BlockNumber blkno)
 		heap_mask((char *) page, blkno);
 	else if (hdr->pd_special == BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData)))
 		btree_mask((char *) page, blkno);
-	else if (hdr->pd_special == BLCKSZ - sizeof(uint32))
-		seq_mask((char *) page, blkno);
 	else
 	{
 		mask_page_hint_bits(page);
@@ -138,8 +135,9 @@ StrataVerifyPage(RelFileLocator rlocator, ForkNumber forknum,
 	page_lsn = PageGetLSN((Page) page);
 
 	/*
-	 * Skip pages whose last change has not been ingested yet, and pages
-	 * with implausible LSNs (e.g. pre-strata bootstrap data).
+	 * Skip pages without an LSN and pages whose last change has not
+	 * been ingested yet: reconstruction at the page's LSN needs every
+	 * entry up to it.
 	 */
 	if (XLogRecPtrIsInvalid(page_lsn) ||
 		page_lsn > StrataGlobal->ingested_lsn)
@@ -149,30 +147,39 @@ StrataVerifyPage(RelFileLocator rlocator, ForkNumber forknum,
 	}
 
 	/*
-	 * Only page layouts of resource managers the redo engine supports
-	 * can be verified: heap (no special space), nbtree, and sequence
-	 * pages.  Other AMs may reconstruct "successfully" from full-page
-	 * images alone, yet set hint-style bits without WAL in layouts the
-	 * masking here does not understand, producing false mismatches.
-	 * Hash pages share nbtree's special-space size and are told apart
-	 * by the page id stamped in the last two bytes.
+	 * Only page layouts whose non-WAL changes the masking understands
+	 * can be verified: heap (no special space) and nbtree.  Other AMs
+	 * may reconstruct "successfully" from full-page images alone, yet
+	 * set hint-style bits without WAL in layouts the masking here does
+	 * not understand, producing false mismatches.  Hash and GiST pages
+	 * share nbtree's special-space size and are told apart by the page
+	 * id stamped in the last two bytes.
+	 *
+	 * Sequence pages are excluded on purpose: nextval logs the values
+	 * it will hand out next but writes the current ones to the page,
+	 * so the page never equals its own WAL record.  Their 8-byte
+	 * special space is also the size GIN, BRIN and SP-GiST use.
 	 */
 	{
 		uint16		special = ((PageHeader) page)->pd_special;
 
 		if (special != BLCKSZ &&
-			special != BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData)) &&
-			special != BLCKSZ - sizeof(uint32))
+			special != BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData)))
 		{
 			verify_pages_skipped++;
 			return true;
 		}
 
-		if (special == BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData)) &&
-			*((const uint16 *) (page + BLCKSZ - sizeof(uint16))) == HASHO_PAGE_ID)
+		if (special == BLCKSZ - MAXALIGN(sizeof(BTPageOpaqueData)))
 		{
-			verify_pages_skipped++;
-			return true;
+			uint16		page_id =
+				*((const uint16 *) (page + BLCKSZ - sizeof(uint16)));
+
+			if (page_id == HASHO_PAGE_ID || page_id == GIST_PAGE_ID)
+			{
+				verify_pages_skipped++;
+				return true;
+			}
 		}
 	}
 
