@@ -291,8 +291,8 @@ StrataReconstructPage(const StrataKey *key,
 	 * key's older deltas are still required and no floor applies.  Only
 	 * relation and SLRU block keys are materialized in image layers.
 	 * If the image bytes cannot be read, reconstruct from the full delta
-	 * chain instead — correct, just slower — and let the WARNING from
-	 * the reader surface the damaged file.
+	 * chain instead, which is correct but slower, and let the WARNING
+	 * from the reader surface the damaged file.
 	 */
 	if (snap->num_images > 0 &&
 		(StrataKeyIsRelBlockKey(key) || StrataKeyIsSlruBlockKey(key)))

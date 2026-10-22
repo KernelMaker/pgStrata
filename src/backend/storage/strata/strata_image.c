@@ -28,9 +28,9 @@
  *
  *	  Images are derived data: regenerable from delta layers at any time,
  *	  never gating persisted_lsn or WAL retention.  A key whose chain
- *	  cannot be reconstructed at lsn_img is skipped — reconstruction
- *	  establishes the image floor per key, so a missing key simply keeps
- *	  its full delta chain.
+ *	  cannot be reconstructed at lsn_img is skipped: reconstruction
+ *	  establishes the image floor per key, so a missing key keeps its
+ *	  full delta chain.
  *
  * Copyright (c) 2026, Zhao Song
  *
@@ -500,7 +500,7 @@ strata_image_generate(StrataSnapshot *snap,
 
 			/*
 			 * Preemption: yield to compaction when L0 layers pile up.
-			 * The unlocked num_l0 read is advisory — the check fires on
+			 * The unlocked num_l0 read is advisory; the check fires on
 			 * the next pass if a stale value is seen.
 			 */
 			if (++keys_since_check >= IMAGE_PREEMPT_CHECK_INTERVAL)

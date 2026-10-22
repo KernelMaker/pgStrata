@@ -337,14 +337,17 @@ strata_zeroextend(SMgrRelation reln, ForkNumber forknum,
 /* ----------------------------------------------------------------
  *	strata_prefetch -- Initiate asynchronous read
  *
- *	No-op for strata.  Layer reads are memory-backed or sequential
- *	file reads where prefetch is not beneficial.  Return true.
+ *	Normal-mode reads come from md.c, so the prefetch goes there too.
+ *	Time Travel reads are layer reconstructions, which prefetch cannot
+ *	help; report success without doing anything.
  * ----------------------------------------------------------------
  */
 bool
 strata_prefetch(SMgrRelation reln, ForkNumber forknum,
 				BlockNumber blocknum, int nblocks)
 {
+	if (!StrataTimeTravelActive())
+		return mdprefetch(reln, forknum, blocknum, nblocks);
 	return true;
 }
 
@@ -552,24 +555,27 @@ strata_writev(SMgrRelation reln, ForkNumber forknum,
 /* ----------------------------------------------------------------
  *	strata_writeback -- Advise kernel to write back a range
  *
- *	No-op for strata.  Layer data is managed by the flush worker.
+ *	Pages are written through md.c, so the hint goes there.  A
+ *	time-traveling session never dirties shared buffers and the
+ *	checkpointer and bgwriter never time travel, so no TT process
+ *	reaches this.
  * ----------------------------------------------------------------
  */
 void
 strata_writeback(SMgrRelation reln, ForkNumber forknum,
 				 BlockNumber blocknum, BlockNumber nblocks)
 {
-	/* no-op */
+	if (!StrataTimeTravelActive())
+		mdwriteback(reln, forknum, blocknum, nblocks);
 }
 
 
 /* ----------------------------------------------------------------
  *	strata_nblocks -- Get number of blocks in a relation fork
  *
- *	Uses StrataReconstructPage to search ALL layers (in-memory
- *	and on-disk) for the latest StrataRelSizeKey.  The reconstruct
- *	engine correctly walks through all layers, not just the first
- *	match.  Falls back to mdnblocks() for bootstrap data.
+ *	Normal mode answers from md.c.  Time Travel uses
+ *	StrataReconstructPage to search all layers (in-memory and
+ *	on-disk) for the latest StrataRelSizeKey at the target LSN.
  * ----------------------------------------------------------------
  */
 BlockNumber

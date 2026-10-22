@@ -165,7 +165,7 @@ typedef struct StrataGlobalState
 	 * last_image_check_lsn gates trigger evaluation (persisted in the
 	 * layer manifest so the gate survives restarts).  The resume key
 	 * marks where a preempted generation pass left off; it is
-	 * process-lifetime state only — after a restart the trigger
+	 * process-lifetime state only; after a restart the trigger
 	 * recomputation regenerates whatever is missing, since images are
 	 * derived data.  All fields are modified under global_lock.
 	 */

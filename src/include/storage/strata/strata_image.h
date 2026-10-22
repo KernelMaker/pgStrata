@@ -6,7 +6,7 @@
  *	  Image layers hold one full page image per key at a single LSN.
  *	  They bound reconstruction cost: a read walks only the deltas above
  *	  the newest covering image, then applies them to the image.  Images
- *	  are derived data — regenerable from delta layers at any time — and
+ *	  are derived data, regenerable from delta layers at any time, and
  *	  never gate persisted_lsn or WAL retention.
  *
  * Copyright (c) 2026, Zhao Song

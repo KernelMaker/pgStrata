@@ -42,8 +42,8 @@ typedef struct StrataLayerDesc
 {
 	StrataKey		key_start;
 	StrataKey		key_end;
-	XLogRecPtr		lsn_start;		/* inclusive; == lsn_end for image layers */
-	XLogRecPtr		lsn_end;		/* exclusive for delta layers */
+	XLogRecPtr		lsn_start;		/* delta: entries have lsn_start < lsn; image: == lsn_end */
+	XLogRecPtr		lsn_end;		/* delta: entries have lsn <= lsn_end (the freeze LSN) */
 	StrataLayerKind kind;
 	StrataTimelineId timeline_id;
 	uint64			file_size;

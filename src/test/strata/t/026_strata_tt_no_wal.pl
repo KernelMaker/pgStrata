@@ -66,8 +66,8 @@ my ($wd_stdout, $wd_stderr) = run_command(
 unlike($wd_stdout, qr/PRUNE/,
 	'TT query emitted no prune WAL records');
 
-# Control: the same pages ARE prunable — a normal scan does emit a
-# prune record — proving both the bait and the pg_waldump check work.
+# Control: the same pages are prunable.  A normal scan does emit a
+# prune record, proving both the bait and the pg_waldump check work.
 my $lsn_c0 = $node->safe_psql('postgres',
 	'SELECT pg_current_wal_insert_lsn()');
 $node->safe_psql('postgres', 'SELECT count(*) FROM prune_bait');

@@ -209,7 +209,7 @@ heap_page_prune_opt(Relation relation, Buffer buffer)
 	/*
 	 * Never prune during Time Travel: the buffer holds a historical page
 	 * reconstruction in a local buffer, and pruning it would emit a real
-	 * PRUNE record built from historical line pointers — replayed onto
+	 * PRUNE record built from historical line pointers, replayed onto
 	 * the current page by crash recovery and ingested into layer history.
 	 * The horizon check below also blocks this today (the TT snapshot's
 	 * published xmin makes every historical pd_prune_xid non-removable),

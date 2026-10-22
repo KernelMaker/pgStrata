@@ -182,7 +182,7 @@ ExecVacuum(ParseState *pstate, VacuumStmt *vacstmt, bool isTopLevel)
 	 * VACUUM ignores XactReadOnly and prunes without assigning an xid, so
 	 * the time-travel xid barrier in AssignTransactionId doesn't cover it.
 	 * In a TT session its page reads would return historical
-	 * reconstructions in local buffers — pruning those would emit WAL
+	 * reconstructions in local buffers, and pruning those would emit WAL
 	 * built from historical state.
 	 */
 	if (StrataTimeTravelActive())

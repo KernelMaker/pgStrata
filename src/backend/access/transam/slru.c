@@ -818,8 +818,8 @@ SlruPhysicalReadPage(SlruCtl ctl, int64 pageno, int slotno)
 	 * shared SLRU cache: the slot would carry the real page tag, so
 	 * normal backends would get cache hits on historical content
 	 * (entries created after the target LSN read as zero).  The
-	 * versioned SLRUs are intercepted above this level with per-backend
-	 * buffers (clog.c TransactionIdGetStatus, multixact.c
+	 * versioned SLRUs listed below are intercepted above this level with
+	 * per-backend buffers (clog.c TransactionIdGetStatus, multixact.c
 	 * GetMultiXactIdMembersTT); reaching this function for one of them
 	 * under TT means an interception is missing, which must fail rather
 	 * than fall through to a current-timeline read.  Non-versioned SLRUs

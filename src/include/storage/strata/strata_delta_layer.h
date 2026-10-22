@@ -37,8 +37,8 @@ typedef struct StrataDeltaLayerSummary
 	uint64		timeline_id;
 	StrataKey	key_start;			/* 18 bytes */
 	StrataKey	key_end;			/* 18 bytes */
-	XLogRecPtr	lsn_start;			/* inclusive */
-	XLogRecPtr	lsn_end;			/* exclusive */
+	XLogRecPtr	lsn_start;			/* entries satisfy lsn_start < lsn */
+	XLogRecPtr	lsn_end;			/* and lsn <= lsn_end (the freeze LSN) */
 	uint32		index_start_blk;
 	uint32		index_root_blk;
 	uint32		num_entries;

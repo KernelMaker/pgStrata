@@ -415,8 +415,8 @@ strata_heap_redo_update(char *page, XLogReaderState *reader,
 				 * redo_decode_buf.  This is safe because all pages in a
 				 * multi-block WAL record share the same raw record bytes
 				 * on their delta chains.  The old page's newest entry at
-				 * request_lsn is always this UPDATE's own block-1 delta
-				 * — the same raw bytes.  Since reconstruction processes
+				 * request_lsn is always this UPDATE's own block-1 delta,
+				 * the same raw bytes.  Since reconstruction processes
 				 * entries oldest-first, the final inner redo re-decodes
 				 * this same record, restoring redo_decode_buf identically.
 				 * The xlrec and recdata pointers remain valid after return.
